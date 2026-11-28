@@ -180,6 +180,13 @@ def _upsert_player_fixture(db: Session, player_id: int, history: list[dict]) -> 
     return count
 
 
+async def get_live_gw_data(event: int):
+    async with httpx.AsyncClient() as client:
+        r = await client.get(f"{FPL_BASE}/event/{event}/live/")
+        r.raise_for_status()
+        return r.json()
+
+
 async def get_manager_picks(manager_id: int, event: int):
     async with httpx.AsyncClient() as client:
         r = await client.get(f"{FPL_BASE}/entry/{manager_id}/event/{event}/picks/")

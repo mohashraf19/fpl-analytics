@@ -1,8 +1,50 @@
-import { useState, useEffect, useMemo } from 'react'
+import { useState, useEffect, useMemo, useRef, useCallback, useLayoutEffect } from 'react'
+import { ScatterChart, Scatter, XAxis, YAxis, CartesianGrid, Tooltip as RTooltip, ResponsiveContainer, BarChart, Bar, Cell, LineChart, Line } from 'recharts'
 import './App.css'
 
-const API = 'http://localhost:8000/api'
+const API = 'http://localhost:8002/api'
 const POS_MAP = { 1: 'GK', 2: 'DEF', 3: 'MID', 4: 'FWD' }
+const POS_COLORS = { GK: '#f0a030', DEF: '#00d68f', MID: '#4dabf7', FWD: '#ff6b6b' }
+
+const NAV_ICONS = {
+  xp: '⟐', captaincy: '♛', squad: '⬡', form: '◎', risers: '↗',
+  momentum: '⇡', live: '●', pickteam: '⊞', myteam: '♟', transfers: '⇄',
+  planner: '◈', allfix: '◧', fixtures: '▦',
+}
+
+function formatCost(tenths) {
+  return `£${(tenths / 10).toFixed(1)}m`
+}
+
+function formatRank(n) {
+  if (n == null) return '-'
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`
+  return n.toLocaleString()
+}
+
+const TIPS = {
+  xp: 'Model-predicted expected points for next fixture',
+  differential_value: 'xP × (1 − ownership%) — high = rank-moving potential',
+  captain_diff: '2×xP × (1 − ownership%) — captain differential impact',
+  captain_value: '2×xP + 3×P(haul) + 1.5×(1−own%) — composite captain score',
+  p_haul: 'Probability of a 5+ point return (haul)',
+  overperformance_p90: 'Goals + assists above expected per 90 minutes',
+  value_signal: 'Whether player is overperforming or underperforming xG',
+  adjusted_score: 'Riser score weighted by xP and minutes trend',
+  overall_momentum: 'Attack momentum + defence momentum combined',
+  attack_rating: 'Dixon-Coles estimated attack strength',
+  defence_rating: 'Dixon-Coles estimated defence strength',
+  strength_score: 'Combined attack + defence rating',
+  form_score: 'Recent form vs season average',
+  'breakdown.minutes': 'Expected minutes in next fixture',
+  'breakdown.goals': 'Expected goals contribution to points',
+  'breakdown.assists': 'Expected assists contribution to points',
+  'breakdown.clean_sheet': 'Expected clean sheet points',
+  'breakdown.defensive_contribution': 'Expected defensive bonus points',
+  'breakdown.bonus': 'Expected bonus points',
+  ownership: 'Percentage of FPL managers who own this player',
+}
 
 function useSort(defaultKey, defaultDir = 'desc') {
   const [sortKey, setSortKey] = useState(defaultKey)
@@ -41,10 +83,287 @@ function useSort(defaultKey, defaultDir = 'desc') {
 
 function SortTh({ label, field, sortKey, sortDir, onSort }) {
   const active = sortKey === field
+  const tip = TIPS[field]
   return (
-    <th onClick={() => onSort(field)} style={{ cursor: 'pointer', userSelect: 'none' }}>
-      {label} {active ? (sortDir === 'desc' ? '▼' : '▲') : ''}
+    <th onClick={() => onSort(field)} style={{ cursor: 'pointer', userSelect: 'none' }} className="sortable-th">
+      <span className="th-content">
+        {label} {active ? (sortDir === 'desc' ? '▼' : '▲') : ''}
+        {tip && <span className="th-tip" data-tip={tip}>?</span>}
+      </span>
     </th>
+  )
+}
+
+function SkeletonTable({ cols = 6, rows = 8 }) {
+  return (
+    <div className="skeleton-table">
+      {Array.from({ length: rows }).map((_, i) => (
+        <div key={i} className="skeleton-row" style={{ animationDelay: `${i * 60}ms` }}>
+          {Array.from({ length: cols }).map((_, j) => (
+            <div key={j} className="skeleton-cell" />
+          ))}
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function EmptyState({ icon = '📊', title, message, action, onAction }) {
+  return (
+    <div className="empty-state">
+      <div className="empty-icon">{icon}</div>
+      <h3 className="empty-title">{title}</h3>
+      <p className="empty-message">{message}</p>
+      {action && <button className="empty-action" onClick={onAction}>{action}</button>}
+    </div>
+  )
+}
+
+function AnimatedNumber({ value, decimals = 1, prefix = '', suffix = '' }) {
+  const [display, setDisplay] = useState(0)
+  const prevRef = useRef(0)
+
+  useEffect(() => {
+    const from = prevRef.current
+    const to = value
+    if (from === to) return
+    const duration = 600
+    const start = performance.now()
+    const step = (now) => {
+      const t = Math.min((now - start) / duration, 1)
+      const ease = 1 - Math.pow(1 - t, 3)
+      setDisplay(from + (to - from) * ease)
+      if (t < 1) requestAnimationFrame(step)
+      else prevRef.current = to
+    }
+    requestAnimationFrame(step)
+  }, [value])
+
+  return <>{prefix}{display.toFixed(decimals)}{suffix}</>
+}
+
+function useToast() {
+  const [toasts, setToasts] = useState([])
+  const show = useCallback((message, type = 'info') => {
+    const id = Date.now()
+    setToasts(t => [...t, { id, message, type }])
+    setTimeout(() => setToasts(t => t.filter(x => x.id !== id)), 3500)
+  }, [])
+  return { toasts, show }
+}
+
+function ToastContainer({ toasts }) {
+  if (!toasts.length) return null
+  return (
+    <div className="toast-container">
+      {toasts.map(t => (
+        <div key={t.id} className={`toast toast-${t.type}`}>
+          {t.type === 'success' && '✓ '}
+          {t.type === 'info' && 'ℹ '}
+          {t.message}
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function SearchInput({ value, onChange, placeholder = 'Search players...' }) {
+  return (
+    <div className="search-input-wrap">
+      <span className="search-icon">⌕</span>
+      <input
+        type="text"
+        className="search-input"
+        value={value}
+        onChange={e => onChange(e.target.value)}
+        placeholder={placeholder}
+      />
+      {value && <button className="search-clear" onClick={() => onChange('')}>×</button>}
+    </div>
+  )
+}
+
+function exportCSV(rows, columns, filename) {
+  const header = columns.map(c => c.label).join(',')
+  const body = rows.map(r =>
+    columns.map(c => {
+      const v = c.get(r)
+      return typeof v === 'string' && v.includes(',') ? `"${v}"` : v
+    }).join(',')
+  ).join('\n')
+  const blob = new Blob([header + '\n' + body], { type: 'text/csv' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
+function CompareModal({ players, onClose }) {
+  const ref = useRef()
+
+  useEffect(() => {
+    const handler = (e) => { if (ref.current && !ref.current.contains(e.target)) onClose() }
+    document.addEventListener('mousedown', handler)
+    return () => document.removeEventListener('mousedown', handler)
+  }, [onClose])
+
+  useEffect(() => {
+    const handler = (e) => { if (e.key === 'Escape') onClose() }
+    document.addEventListener('keydown', handler)
+    return () => document.removeEventListener('keydown', handler)
+  }, [onClose])
+
+  if (!players.length) return null
+
+  const stats = [
+    { label: 'xP', get: p => (p.xp || 0).toFixed(2) },
+    { label: 'Ownership', get: p => `${(p.ownership || 0).toFixed(1)}%` },
+    { label: 'Diff Value', get: p => (p.differential_value || 0).toFixed(2) },
+    { label: 'Cost', get: p => formatCost(p.now_cost || p.cost || 0) },
+    { label: 'Minutes', get: p => (p.breakdown?.minutes || 0).toFixed(1) },
+    { label: 'Goals', get: p => (p.breakdown?.goals || 0).toFixed(1) },
+    { label: 'Assists', get: p => (p.breakdown?.assists || 0).toFixed(1) },
+    { label: 'CS', get: p => (p.breakdown?.clean_sheet || 0).toFixed(1) },
+    { label: 'Bonus', get: p => (p.breakdown?.bonus || 0).toFixed(1) },
+  ]
+
+  return (
+    <div className="modal-backdrop">
+      <div className="compare-modal" ref={ref}>
+        <button className="modal-close" onClick={onClose}>×</button>
+        <h3 className="compare-title">Player Comparison</h3>
+        <table className="compare-table">
+          <thead>
+            <tr>
+              <th></th>
+              {players.map(p => (
+                <th key={p.player_id}>
+                  <span className={`pos pos-${p.position || POS_MAP[p.element_type]}`}>
+                    {p.position || POS_MAP[p.element_type]}
+                  </span>
+                  <div className="compare-player-name">{p.web_name}</div>
+                  <div className="compare-team">{p.team}</div>
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {stats.map(s => {
+              const vals = players.map(p => parseFloat(s.get(p)) || 0)
+              const best = Math.max(...vals)
+              return (
+                <tr key={s.label}>
+                  <td className="compare-stat-label">{s.label}</td>
+                  {players.map((p, i) => (
+                    <td key={p.player_id} className={vals[i] === best && players.length > 1 ? 'compare-best' : ''}>
+                      {s.get(p)}
+                    </td>
+                  ))}
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  )
+}
+
+function PlayerDetailModal({ player, onClose, allPlayers }) {
+  const ref = useRef()
+
+  useEffect(() => {
+    const handler = (e) => {
+      if (ref.current && !ref.current.contains(e.target)) onClose()
+    }
+    document.addEventListener('mousedown', handler)
+    return () => document.removeEventListener('mousedown', handler)
+  }, [onClose])
+
+  useEffect(() => {
+    const handler = (e) => { if (e.key === 'Escape') onClose() }
+    document.addEventListener('keydown', handler)
+    return () => document.removeEventListener('keydown', handler)
+  }, [onClose])
+
+  if (!player) return null
+
+  const bd = player.breakdown || {}
+  const components = [
+    { label: 'Minutes', value: bd.minutes || 0 },
+    { label: 'Goals', value: bd.goals || 0 },
+    { label: 'Assists', value: bd.assists || 0 },
+    { label: 'CS', value: bd.clean_sheet || 0 },
+    { label: 'DefCon', value: bd.defensive_contribution || 0 },
+    { label: 'Bonus', value: bd.bonus || 0 },
+  ].filter(c => c.value > 0)
+
+  const barColors = ['#6c5ce7', '#4dabf7', '#00d68f', '#f0a030', '#ff6b6b', '#ffc048']
+
+  return (
+    <div className="modal-backdrop">
+      <div className="player-detail-modal" ref={ref}>
+        <button className="modal-close" onClick={onClose}>×</button>
+
+        <div className="pd-header">
+          <div className="pd-name-row">
+            <span className={`pos pos-${player.position || POS_MAP[player.element_type]}`}>
+              {player.position || POS_MAP[player.element_type]}
+            </span>
+            <h2>{player.web_name}</h2>
+          </div>
+          <div className="pd-meta">
+            <span>{player.team}</span>
+            {player.opponent && <span>vs {player.opponent} {player.is_home ? '(H)' : '(A)'}</span>}
+            {player.now_cost && <span>{formatCost(player.now_cost)}</span>}
+          </div>
+        </div>
+
+        <div className="pd-stats-grid">
+          <div className="pd-stat">
+            <span className="pd-stat-label">xP</span>
+            <span className="pd-stat-value accent">{(player.xp || 0).toFixed(2)}</span>
+          </div>
+          <div className="pd-stat">
+            <span className="pd-stat-label">Ownership</span>
+            <span className="pd-stat-value">{(player.ownership || 0).toFixed(1)}%</span>
+          </div>
+          <div className="pd-stat">
+            <span className="pd-stat-label">Diff Value</span>
+            <span className="pd-stat-value">{(player.differential_value || 0).toFixed(2)}</span>
+          </div>
+          {player.p_haul != null && (
+            <div className="pd-stat">
+              <span className="pd-stat-label">P(Haul)</span>
+              <span className="pd-stat-value">{(player.p_haul * 100).toFixed(1)}%</span>
+            </div>
+          )}
+        </div>
+
+        {components.length > 0 && (
+          <div className="pd-chart-section">
+            <h4>xP Breakdown</h4>
+            <ResponsiveContainer width="100%" height={180}>
+              <BarChart data={components} layout="vertical" margin={{ left: 50, right: 20, top: 5, bottom: 5 }}>
+                <XAxis type="number" tick={{ fill: '#5c6478', fontSize: 11 }} axisLine={false} tickLine={false} />
+                <YAxis type="category" dataKey="label" tick={{ fill: '#b4bcd0', fontSize: 12 }} axisLine={false} tickLine={false} width={50} />
+                <Bar dataKey="value" radius={[0, 4, 4, 0]} barSize={20}>
+                  {components.map((_, i) => (
+                    <Cell key={i} fill={barColors[i % barColors.length]} />
+                  ))}
+                </Bar>
+                <RTooltip
+                  contentStyle={{ background: '#1a1e2a', border: '1px solid #1e2233', borderRadius: 8, color: '#e4e8f0', fontSize: 12 }}
+                  formatter={(v) => [v.toFixed(2), 'Points']}
+                />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        )}
+      </div>
+    </div>
   )
 }
 
@@ -63,6 +382,8 @@ function App() {
   const [plannerData, setPlannerData] = useState(null)
   const [pickTeamData, setPickTeamData] = useState(null)
   const [captaincyData, setCaptaincyData] = useState([])
+  const [liveData, setLiveData] = useState(null)
+  const [livePolling, setLivePolling] = useState(false)
   const [freeTransfers, setFreeTransfers] = useState(1)
   const [plannerHorizon, setPlannerHorizon] = useState(5)
   const [managerId, setManagerId] = useState(localStorage.getItem('fpl_manager_id') || '')
@@ -72,6 +393,7 @@ function App() {
   const [minOwnership, setMinOwnership] = useState(1.0)
   const [minStartRate, setMinStartRate] = useState(0.3)
   const [minAppearances, setMinAppearances] = useState(3)
+  const { toasts, show: showToast } = useToast()
 
   const fetchData = async (endpoint, setter) => {
     setLoading(true)
@@ -79,8 +401,10 @@ function App() {
       const r = await fetch(`${API}/analytics/${endpoint}`)
       const data = await r.json()
       setter(data)
+      showToast(`${endpoint.replace(/-/g, ' ')} loaded`, 'success')
     } catch (e) {
       console.error(e)
+      showToast('Failed to load data', 'error')
     }
     setLoading(false)
   }
@@ -98,6 +422,7 @@ function App() {
       setter(data)
     } catch (e) {
       console.error(e)
+      showToast('Failed to load data', 'error')
     }
     setLoading(false)
   }
@@ -145,6 +470,27 @@ function App() {
     }
     setLoading(false)
   }
+
+  const fetchLiveTeam = async (silent = false) => {
+    if (!managerId) return
+    try { localStorage.setItem('fpl_manager_id', managerId) } catch {}
+    if (!silent) setLoading(true)
+    try {
+      const r = await fetch(`${API}/analytics/live-team/${managerId}`)
+      const data = await r.json()
+      setLiveData(data)
+      if (data.all_finished) setLivePolling(false)
+    } catch (e) {
+      console.error(e)
+    }
+    if (!silent) setLoading(false)
+  }
+
+  useEffect(() => {
+    if (!livePolling || tab !== 'live') return
+    const id = setInterval(() => fetchLiveTeam(true), 60000)
+    return () => clearInterval(id)
+  }, [livePolling, tab, managerId])
 
   const fetchPlanner = async () => {
     if (!managerId) return
@@ -195,6 +541,7 @@ function App() {
     {
       title: 'My FPL',
       items: [
+        { id: 'live', label: 'Live GW' },
         { id: 'pickteam', label: 'Pick Team' },
         { id: 'myteam', label: 'My Team' },
         { id: 'transfers', label: 'Transfers' },
@@ -248,7 +595,8 @@ function App() {
                   onClick={() => setTab(item.id)}
                   title={item.label}
                 >
-                  {sidebarOpen ? item.label : item.label.charAt(0)}
+                  <span className="nav-icon">{NAV_ICONS[item.id] || '·'}</span>
+                  {sidebarOpen && <span className="nav-label">{item.label}</span>}
                 </button>
               ))}
             </div>
@@ -302,7 +650,7 @@ function App() {
             </div>
           )}
 
-          {loading && <div className="loading">Loading...</div>}
+          {loading && <SkeletonTable cols={['xp','captaincy','form','risers','momentum'].includes(tab) ? 8 : 5} />}
 
           {tab === 'xp' && <XPTable data={filterByPos(xpData)} />}
           {tab === 'allfix' && <AllFixturesView fixtures={allFixtures} />}
@@ -312,6 +660,16 @@ function App() {
           {tab === 'momentum' && <MomentumTable data={momentumData} />}
           {tab === 'captaincy' && <CaptaincyView data={filterByPos(captaincyData)} />}
           {tab === 'squad' && squadData && <SquadView data={squadData} />}
+          {tab === 'live' && (
+            <LiveGWView
+              data={liveData}
+              managerId={managerId}
+              setManagerId={setManagerId}
+              polling={livePolling}
+              setPolling={setLivePolling}
+              onFetch={fetchLiveTeam}
+            />
+          )}
           {tab === 'pickteam' && (
             <PickTeamView
               data={pickTeamData}
@@ -354,6 +712,27 @@ function App() {
           )}
         </main>
       </div>
+
+      <nav className="mobile-bottom-nav">
+        {[
+          { id: 'xp', label: 'xP', icon: '⟐' },
+          { id: 'captaincy', label: 'Captain', icon: '♛' },
+          { id: 'live', label: 'Live', icon: '●' },
+          { id: 'pickteam', label: 'Pick', icon: '⊞' },
+          { id: 'transfers', label: 'Transfers', icon: '⇄' },
+        ].map(item => (
+          <button
+            key={item.id}
+            className={`bottom-nav-item ${tab === item.id ? 'active' : ''}`}
+            onClick={() => setTab(item.id)}
+          >
+            <span className="bottom-nav-icon">{item.icon}</span>
+            <span className="bottom-nav-label">{item.label}</span>
+          </button>
+        ))}
+      </nav>
+
+      <ToastContainer toasts={toasts} />
     </div>
   )
 }
@@ -585,8 +964,14 @@ function PitchView({ squad, showCaptain = false }) {
       <div className="pitch-name">{p.web_name}</div>
       <div className="pitch-info">
         <span className="pitch-xp">{p.xp.toFixed(1)}</span>
-        <span className="pitch-cost">{(p.cost / 10).toFixed(1)}m</span>
+        <span className="pitch-cost">{formatCost(p.cost)}</span>
       </div>
+      {p.ownership != null && (
+        <div className="pitch-eo">
+          <span className={`pitch-own ${p.ownership <= 10 ? 'own-low' : p.ownership >= 50 ? 'own-high' : ''}`}>{p.ownership.toFixed(0)}%</span>
+          <span className={`pitch-diff ${p.differential_value >= 3 ? 'diff-high' : p.differential_value >= 1.5 ? 'diff-mid' : ''}`}>D:{p.differential_value.toFixed(1)}</span>
+        </div>
+      )}
     </div>
   )
 
@@ -610,58 +995,176 @@ function PitchView({ squad, showCaptain = false }) {
   )
 }
 
+function DifferentialScatter({ data }) {
+  const chartData = data.slice(0, 80).map(p => ({
+    name: p.web_name,
+    xp: p.xp,
+    ownership: p.ownership,
+    diff: p.differential_value,
+    pos: p.position,
+  }))
+
+  return (
+    <div className="chart-container">
+      <h4 className="chart-title">xP vs Ownership — Differential Quadrant</h4>
+      <ResponsiveContainer width="100%" height={300}>
+        <ScatterChart margin={{ top: 10, right: 20, bottom: 10, left: 10 }}>
+          <CartesianGrid strokeDasharray="3 3" stroke="#1e2233" />
+          <XAxis dataKey="ownership" name="Ownership" unit="%" tick={{ fill: '#5c6478', fontSize: 11 }} axisLine={{ stroke: '#1e2233' }} />
+          <YAxis dataKey="xp" name="xP" tick={{ fill: '#5c6478', fontSize: 11 }} axisLine={{ stroke: '#1e2233' }} />
+          <RTooltip
+            contentStyle={{ background: '#1a1e2a', border: '1px solid #1e2233', borderRadius: 8, color: '#e4e8f0', fontSize: 12 }}
+            formatter={(v, name) => [typeof v === 'number' ? v.toFixed(2) : v, name]}
+            labelFormatter={() => ''}
+            content={({ payload }) => {
+              if (!payload?.length) return null
+              const d = payload[0]?.payload
+              if (!d) return null
+              return (
+                <div style={{ background: '#1a1e2a', border: '1px solid #1e2233', borderRadius: 8, padding: '8px 12px', color: '#e4e8f0', fontSize: 12 }}>
+                  <div style={{ fontWeight: 600, marginBottom: 4 }}>{d.name}</div>
+                  <div>xP: {d.xp.toFixed(2)} · Own: {d.ownership.toFixed(1)}%</div>
+                  <div style={{ color: '#00d68f' }}>Diff: {d.diff.toFixed(2)}</div>
+                </div>
+              )
+            }}
+          />
+          <Scatter data={chartData.filter(d => d.pos === 'GK')} fill={POS_COLORS.GK} name="GK" opacity={0.8} />
+          <Scatter data={chartData.filter(d => d.pos === 'DEF')} fill={POS_COLORS.DEF} name="DEF" opacity={0.8} />
+          <Scatter data={chartData.filter(d => d.pos === 'MID')} fill={POS_COLORS.MID} name="MID" opacity={0.8} />
+          <Scatter data={chartData.filter(d => d.pos === 'FWD')} fill={POS_COLORS.FWD} name="FWD" opacity={0.8} />
+        </ScatterChart>
+      </ResponsiveContainer>
+      <div className="chart-legend">
+        {Object.entries(POS_COLORS).map(([pos, color]) => (
+          <span key={pos} className="legend-item"><span className="legend-dot" style={{ background: color }} />{pos}</span>
+        ))}
+        <span className="legend-hint">Top-left = high xP, low ownership = best differentials</span>
+      </div>
+    </div>
+  )
+}
+
 function XPTable({ data }) {
   const { sortKey, sortDir, toggle, sorted } = useSort('ownership')
+  const [selectedPlayer, setSelectedPlayer] = useState(null)
+  const [showChart, setShowChart] = useState(false)
+  const [search, setSearch] = useState('')
+  const [compareIds, setCompareIds] = useState(new Set())
+  const [showCompare, setShowCompare] = useState(false)
 
   const accessor = (d, k) => {
     if (k.startsWith('breakdown.')) return d.breakdown?.[k.slice(10)]
     return d[k]
   }
 
-  const rows = sorted(data, accessor).slice(0, 50)
+  const filtered = useMemo(() => {
+    if (!search) return data
+    const q = search.toLowerCase()
+    return data.filter(p => p.web_name.toLowerCase().includes(q) || p.team?.toLowerCase().includes(q))
+  }, [data, search])
+
+  const rows = sorted(filtered, accessor).slice(0, 50)
   const S = (props) => <SortTh {...props} sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
 
+  const toggleCompare = (id) => {
+    setCompareIds(prev => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else if (next.size < 4) next.add(id)
+      return next
+    })
+  }
+
+  const comparePlayers = data.filter(p => compareIds.has(p.player_id))
+
+  const csvColumns = [
+    { label: 'Player', get: p => p.web_name },
+    { label: 'Pos', get: p => p.position },
+    { label: 'Team', get: p => p.team },
+    { label: 'Cost', get: p => (p.now_cost / 10).toFixed(1) },
+    { label: 'Own%', get: p => p.ownership.toFixed(1) },
+    { label: 'xP', get: p => p.xp.toFixed(2) },
+    { label: 'Diff Val', get: p => p.differential_value.toFixed(2) },
+    { label: 'Mins', get: p => p.breakdown.minutes.toFixed(1) },
+    { label: 'Goals', get: p => p.breakdown.goals.toFixed(1) },
+    { label: 'Assists', get: p => p.breakdown.assists.toFixed(1) },
+  ]
+
+  if (!data.length && !rows.length) return <EmptyState icon="📊" title="No xP data" message="Expected points will appear once the model runs for the current gameweek." />
+
   return (
-    <table>
-      <thead>
-        <tr>
-          <th>#</th>
-          <S label="Player" field="web_name" />
-          <S label="Pos" field="position" />
-          <S label="Team" field="team" />
-          <S label="Opp" field="opponent" />
-          <S label="Cost" field="now_cost" />
-          <S label="Own%" field="ownership" />
-          <S label="xP" field="xp" />
-          <S label="Mins" field="breakdown.minutes" />
-          <S label="Goals" field="breakdown.goals" />
-          <S label="Assists" field="breakdown.assists" />
-          <S label="CS" field="breakdown.clean_sheet" />
-          <S label="DefCon" field="breakdown.defensive_contribution" />
-          <S label="Bonus" field="breakdown.bonus" />
-        </tr>
-      </thead>
-      <tbody>
-        {rows.map((p, i) => (
-          <tr key={p.player_id}>
-            <td>{i + 1}</td>
-            <td className="name">{p.web_name}</td>
-            <td><span className={`pos pos-${p.position}`}>{p.position}</span></td>
-            <td>{p.team}</td>
-            <td className={p.is_home ? 'positive' : ''}>{p.opponent}{p.opponent ? (p.is_home ? ' (H)' : ' (A)') : ''}</td>
-            <td>{(p.now_cost / 10).toFixed(1)}</td>
-            <td>{p.ownership.toFixed(1)}%</td>
-            <td className="xp">{p.xp.toFixed(2)}</td>
-            <td>{p.breakdown.minutes.toFixed(1)}</td>
-            <td>{p.breakdown.goals.toFixed(1)}</td>
-            <td>{p.breakdown.assists.toFixed(1)}</td>
-            <td>{p.breakdown.clean_sheet.toFixed(1)}</td>
-            <td>{p.breakdown.defensive_contribution.toFixed(1)}</td>
-            <td>{p.breakdown.bonus.toFixed(1)}</td>
-          </tr>
-        ))}
-      </tbody>
-    </table>
+    <>
+      <div className="view-toolbar">
+        <SearchInput value={search} onChange={setSearch} />
+        <button className={`toolbar-btn ${showChart ? 'active' : ''}`} onClick={() => setShowChart(c => !c)}>
+          {showChart ? 'Hide Chart' : 'Chart'}
+        </button>
+        {compareIds.size >= 2 && (
+          <button className="toolbar-btn active" onClick={() => setShowCompare(true)}>
+            Compare ({compareIds.size})
+          </button>
+        )}
+        <button className="toolbar-btn" onClick={() => exportCSV(rows, csvColumns, 'fpl-xp.csv')}>
+          Export CSV
+        </button>
+      </div>
+
+      {showChart && <DifferentialScatter data={filtered} />}
+
+      <div className="table-scroll">
+        <table className="sticky-header">
+          <thead>
+            <tr>
+              <th className="th-check"></th>
+              <th>#</th>
+              <S label="Player" field="web_name" />
+              <S label="Pos" field="position" />
+              <S label="Team" field="team" />
+              <S label="Opp" field="opponent" />
+              <S label="Cost" field="now_cost" />
+              <S label="Own%" field="ownership" />
+              <S label="xP" field="xp" />
+              <S label="Diff Val" field="differential_value" />
+              <S label="Mins" field="breakdown.minutes" />
+              <S label="Goals" field="breakdown.goals" />
+              <S label="Assists" field="breakdown.assists" />
+              <S label="CS" field="breakdown.clean_sheet" />
+              <S label="DefCon" field="breakdown.defensive_contribution" />
+              <S label="Bonus" field="breakdown.bonus" />
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((p, i) => (
+              <tr key={p.player_id} className={compareIds.has(p.player_id) ? 'row-selected' : ''}>
+                <td className="td-check">
+                  <input type="checkbox" checked={compareIds.has(p.player_id)}
+                    onChange={() => toggleCompare(p.player_id)} />
+                </td>
+                <td>{i + 1}</td>
+                <td className="name clickable" onClick={() => setSelectedPlayer(p)}>{p.web_name}</td>
+                <td><span className={`pos pos-${p.position}`}>{p.position}</span></td>
+                <td>{p.team}</td>
+                <td className={p.is_home ? 'positive' : ''}>{p.opponent}{p.opponent ? (p.is_home ? ' (H)' : ' (A)') : ''}</td>
+                <td>{formatCost(p.now_cost)}</td>
+                <td>{p.ownership.toFixed(1)}%</td>
+                <td className="xp">{p.xp.toFixed(2)}</td>
+                <td className={p.differential_value >= 3 ? 'diff-high' : p.differential_value >= 1.5 ? 'diff-mid' : ''}>{p.differential_value.toFixed(2)}</td>
+                <td>{p.breakdown.minutes.toFixed(1)}</td>
+                <td>{p.breakdown.goals.toFixed(1)}</td>
+                <td>{p.breakdown.assists.toFixed(1)}</td>
+                <td>{p.breakdown.clean_sheet.toFixed(1)}</td>
+                <td>{p.breakdown.defensive_contribution.toFixed(1)}</td>
+                <td>{p.breakdown.bonus.toFixed(1)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {selectedPlayer && <PlayerDetailModal player={selectedPlayer} onClose={() => setSelectedPlayer(null)} />}
+      {showCompare && comparePlayers.length >= 2 && <CompareModal players={comparePlayers} onClose={() => setShowCompare(false)} />}
+    </>
   )
 }
 
@@ -672,39 +1175,53 @@ function FormTable({ data }) {
   const rows = sorted(filtered).slice(0, 50)
   const S = (props) => <SortTh {...props} sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
 
+  if (!data.length) return <EmptyState icon="🎯" title="No form data" message="Adjust filters or wait for enough fixtures to calculate form vs luck." />
+
+  const flagged = rows.filter(p => (p.value_signal || p.signal) === 'overperforming').slice(0, 3)
+
   return (
-    <table>
-      <thead>
-        <tr>
-          <S label="Player" field="web_name" />
-          <S label="Pos" field="element_type" />
-          <S label="Goals" field="actual_goals" />
-          <S label="xG" field="xg" />
-          <S label="Assists" field="actual_assists" />
-          <S label="xA" field="xa" />
-          <S label="Over/90" field="overperformance_p90" />
-          <S label="xP" field="xp" />
-          <S label="Value" field="value_signal" />
-        </tr>
-      </thead>
-      <tbody>
-        {rows.map(p => (
-          <tr key={p.player_id} className={p.value_signal || p.signal}>
-            <td className="name">{p.web_name}</td>
-            <td><span className={`pos pos-${POS_MAP[p.element_type]}`}>{POS_MAP[p.element_type]}</span></td>
-            <td>{p.actual_goals}</td>
-            <td>{p.xg.toFixed(2)}</td>
-            <td>{p.actual_assists}</td>
-            <td>{p.xa.toFixed(2)}</td>
-            <td className={p.overperformance_p90 > 0 ? 'positive' : 'negative'}>
-              {p.overperformance_p90 > 0 ? '+' : ''}{p.overperformance_p90.toFixed(3)}
-            </td>
-            <td>{(p.xp || 0).toFixed(2)}</td>
-            <td><span className={`signal signal-${p.value_signal || p.signal}`}>{(p.value_signal || p.signal).replace('_', ' ')}</span></td>
-          </tr>
-        ))}
-      </tbody>
-    </table>
+    <>
+      {flagged.length > 0 && (
+        <div className="alert-banner alert-warn">
+          <span className="alert-icon">⚠</span>
+          <span>Regression risk: {flagged.map(p => p.web_name).join(', ')} significantly overperforming xG — returns may decline.</span>
+        </div>
+      )}
+      <div className="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <S label="Player" field="web_name" />
+              <S label="Pos" field="element_type" />
+              <S label="Goals" field="actual_goals" />
+              <S label="xG" field="xg" />
+              <S label="Assists" field="actual_assists" />
+              <S label="xA" field="xa" />
+              <S label="Over/90" field="overperformance_p90" />
+              <S label="xP" field="xp" />
+              <S label="Value" field="value_signal" />
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map(p => (
+              <tr key={p.player_id} className={p.value_signal || p.signal}>
+                <td className="name">{p.web_name}</td>
+                <td><span className={`pos pos-${POS_MAP[p.element_type]}`}>{POS_MAP[p.element_type]}</span></td>
+                <td>{p.actual_goals}</td>
+                <td>{p.xg.toFixed(2)}</td>
+                <td>{p.actual_assists}</td>
+                <td>{p.xa.toFixed(2)}</td>
+                <td className={p.overperformance_p90 > 0 ? 'positive' : 'negative'}>
+                  {p.overperformance_p90 > 0 ? '+' : ''}{p.overperformance_p90.toFixed(3)}
+                </td>
+                <td>{(p.xp || 0).toFixed(2)}</td>
+                <td><span className={`signal signal-${p.value_signal || p.signal}`}>{(p.value_signal || p.signal).replace('_', ' ')}</span></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </>
   )
 }
 
@@ -713,9 +1230,21 @@ function RisersTable({ data }) {
   const rows = sorted(data).slice(0, 50)
   const S = (props) => <SortTh {...props} sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
 
+  if (!data.length) return <EmptyState icon="📈" title="No risers data" message="Adjust filters or wait for enough gameweeks to detect rising players." />
+
+  const hotRisers = rows.filter(p => p.signal === 'rising').slice(0, 3)
+
   return (
-    <table>
-      <thead>
+    <>
+      {hotRisers.length > 0 && (
+        <div className="alert-banner alert-info">
+          <span className="alert-icon">🔥</span>
+          <span>Rising: {hotRisers.map(p => p.web_name).join(', ')} — increasing minutes share and shot involvement.</span>
+        </div>
+      )}
+      <div className="table-scroll">
+        <table>
+          <thead>
         <tr>
           <S label="Player" field="web_name" />
           <S label="Pos" field="element_type" />
@@ -754,6 +1283,8 @@ function RisersTable({ data }) {
         ))}
       </tbody>
     </table>
+      </div>
+    </>
   )
 }
 
@@ -762,7 +1293,10 @@ function MomentumTable({ data }) {
   const rows = sorted(data)
   const S = (props) => <SortTh {...props} sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
 
+  if (!data.length) return <EmptyState icon="📊" title="No momentum data" message="Team momentum is calculated from recent xG data." />
+
   return (
+    <div className="table-scroll">
     <table>
       <thead>
         <tr>
@@ -799,6 +1333,7 @@ function MomentumTable({ data }) {
         ))}
       </tbody>
     </table>
+    </div>
   )
 }
 
@@ -813,7 +1348,7 @@ function SquadView({ data }) {
       <div className="squad-summary">
         <div className="stat-card">
           <span className="stat-label">Starting XI xP</span>
-          <span className="stat-value">{data.starting_xp.toFixed(1)}</span>
+          <span className="stat-value"><AnimatedNumber value={data.starting_xp} /></span>
         </div>
         <div className="stat-card">
           <span className="stat-label">Formation</span>
@@ -821,17 +1356,178 @@ function SquadView({ data }) {
         </div>
         <div className="stat-card">
           <span className="stat-label">Budget Used</span>
-          <span className="stat-value">{(data.total_cost / 10).toFixed(1)}m</span>
+          <span className="stat-value">{formatCost(data.total_cost)}</span>
         </div>
         <div className="stat-card">
           <span className="stat-label">ITB</span>
-          <span className="stat-value">{(data.budget_remaining / 10).toFixed(1)}m</span>
+          <span className="stat-value">{formatCost(data.budget_remaining)}</span>
         </div>
       </div>
       <PitchView squad={data.squad} />
     </div>
   )
 }
+
+function LiveGWView({ data, managerId, setManagerId, polling, setPolling, onFetch }) {
+  const starters = data?.squad?.filter(s => s.starting) || []
+  const bench = data?.squad?.filter(s => !s.starting) || []
+
+  const gk = starters.filter(p => p.element_type === 1)
+  const def_ = starters.filter(p => p.element_type === 2)
+  const mid = starters.filter(p => p.element_type === 3)
+  const fwd = starters.filter(p => p.element_type === 4)
+
+  const LivePlayerCard = ({ p }) => {
+    const playing = p.live_stats.minutes > 0
+    const finished = p.match_finished
+    const delta = p.live_points - p.xp
+
+    return (
+      <div className={`pitch-player pos-bg-${p.position} ${finished ? '' : playing ? 'live-playing' : ''}`}>
+        <div className="pitch-shirt">
+          {p.is_captain && <span className="captain-badge">C</span>}
+          {p.is_vice_captain && <span className="captain-badge vc">V</span>}
+          {playing && !finished && <span className="live-pulse" />}
+        </div>
+        <div className="pitch-name">{p.web_name}</div>
+        <div className="live-points-row">
+          <span className="live-pts-badge">{p.effective_points}</span>
+          <span className={`live-delta ${delta > 0 ? 'positive' : delta < 0 ? 'negative' : ''}`}>
+            {delta > 0 ? '+' : ''}{delta.toFixed(1)}
+          </span>
+        </div>
+        <div className="live-stats-mini">
+          {p.live_stats.goals > 0 && <span title="Goals">⚽{p.live_stats.goals}</span>}
+          {p.live_stats.assists > 0 && <span title="Assists">🅰️{p.live_stats.assists}</span>}
+          {p.live_stats.clean_sheet > 0 && <span title="Clean Sheet">🛡️</span>}
+          {p.live_stats.bonus > 0 && <span title="Bonus" className="live-bonus">+{p.live_stats.bonus}</span>}
+          {p.live_stats.yellow_cards > 0 && <span title="Yellow Card">🟨</span>}
+          {p.live_stats.red_cards > 0 && <span title="Red Card">🟥</span>}
+        </div>
+        <div className="live-fixture-info">
+          {p.opponent} {p.is_home ? '(H)' : '(A)'}
+          {p.match_score && <span className="live-score-mini"> {p.match_score}</span>}
+        </div>
+        {p.ownership != null && (
+          <div className="pitch-eo">
+            <span className={`pitch-own ${p.ownership <= 10 ? 'own-low' : p.ownership >= 50 ? 'own-high' : ''}`}>{p.ownership.toFixed(0)}%</span>
+            <span className={`pitch-diff ${p.differential_value >= 3 ? 'diff-high' : p.differential_value >= 1.5 ? 'diff-mid' : ''}`}>D:{p.differential_value.toFixed(1)}</span>
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  return (
+    <div className="live-view">
+      <div className="manager-input">
+        <input
+          type="text"
+          placeholder="Enter FPL Manager ID"
+          value={managerId}
+          onChange={e => setManagerId(e.target.value)}
+          onKeyDown={e => e.key === 'Enter' && onFetch()}
+        />
+        <button onClick={() => { onFetch(); setPolling(true); }}>Go Live</button>
+        {data && !data.error && (
+          <label className="live-toggle">
+            <input type="checkbox" checked={polling} onChange={e => setPolling(e.target.checked)} />
+            <span>Auto-refresh {polling ? '(60s)' : 'off'}</span>
+          </label>
+        )}
+      </div>
+
+      {data?.error && <div className="error-msg">{data.error}</div>}
+
+      {data && !data.error && (
+        <>
+          <div className="live-header">
+            <div className="squad-summary">
+              <div className="stat-card">
+                <span className="stat-label">{data.team_name}</span>
+                <span className="stat-value" style={{ fontSize: 16 }}>{data.manager_name}</span>
+              </div>
+              <div className="stat-card live-total-card">
+                <span className="stat-label">GW{data.gameweek} Live</span>
+                <span className="stat-value live-total"><AnimatedNumber value={data.total_live_points} decimals={0} /></span>
+              </div>
+              <div className="stat-card">
+                <span className="stat-label">Pre-match xP</span>
+                <span className="stat-value"><AnimatedNumber value={data.total_xp} /></span>
+              </div>
+              <div className="stat-card">
+                <span className="stat-label">Bench Pts</span>
+                <span className="stat-value"><AnimatedNumber value={data.bench_points} decimals={0} /></span>
+              </div>
+              {data.overall_rank && (
+                <div className="stat-card">
+                  <span className="stat-label">Overall Rank</span>
+                  <span className="stat-value" style={{ fontSize: 16 }}>{formatRank(data.overall_rank)}</span>
+                </div>
+              )}
+              {data.gw_rank && (
+                <div className="stat-card">
+                  <span className="stat-label">GW Rank</span>
+                  <span className="stat-value" style={{ fontSize: 16 }}>{formatRank(data.gw_rank)}</span>
+                </div>
+              )}
+              {data.total_points && (
+                <div className="stat-card">
+                  <span className="stat-label">Total Pts</span>
+                  <span className="stat-value">{data.total_points}</span>
+                </div>
+              )}
+              <div className="stat-card">
+                <span className="stat-label">Status</span>
+                <span className={`stat-value live-status ${data.is_live ? 'is-live' : ''}`} style={{ fontSize: 14 }}>
+                  {data.is_live ? '● LIVE' : data.all_finished ? 'Finished' : 'Upcoming'}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="pitch">
+            <div className="pitch-field">
+              <div className="pitch-row">{fwd.map(p => <LivePlayerCard key={p.player_id} p={p} />)}</div>
+              <div className="pitch-row">{mid.map(p => <LivePlayerCard key={p.player_id} p={p} />)}</div>
+              <div className="pitch-row">{def_.map(p => <LivePlayerCard key={p.player_id} p={p} />)}</div>
+              <div className="pitch-row">{gk.map(p => <LivePlayerCard key={p.player_id} p={p} />)}</div>
+            </div>
+          </div>
+
+          <div className="live-bench">
+            <h3>Bench</h3>
+            <div className="live-bench-row">
+              {bench.map(p => (
+                <div key={p.player_id} className="live-bench-player">
+                  <span className={`pos pos-${p.position}`}>{p.position}</span>
+                  <span className="name">{p.web_name}</span>
+                  <span className="live-bench-opp">{p.opponent} {p.is_home ? '(H)' : '(A)'}</span>
+                  <span className="live-pts-badge small">{p.live_points}</span>
+                  <span className="live-bench-xp">xP {p.xp.toFixed(1)}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {data.auto_subs.length > 0 && (
+            <div className="live-autosubs">
+              <h3>Potential Auto-Subs</h3>
+              {data.auto_subs.map((s, i) => (
+                <div key={i} className="change-item change-start">
+                  <span className="change-type">Sub</span>
+                  <span className="change-player">{s.out} → {s.in}</span>
+                  <span className="change-reason">+{s.in_points} pts</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  )
+}
+
 
 function PickTeamView({ data, managerId, setManagerId, freeTransfers, setFreeTransfers, onFetch }) {
   return (
@@ -875,7 +1571,7 @@ function PickTeamView({ data, managerId, setManagerId, freeTransfers, setFreeTra
             </div>
             <div className="stat-card">
               <span className="stat-label">ITB</span>
-              <span className="stat-value">{(data.bank / 10).toFixed(1)}m</span>
+              <span className="stat-value">{formatCost(data.bank)}</span>
             </div>
           </div>
 
@@ -974,7 +1670,7 @@ function MyTeamView({ data, managerId, setManagerId, onFetch }) {
             </div>
             <div className="stat-card">
               <span className="stat-label">Overall Rank</span>
-              <span className="stat-value">{data.overall_rank?.toLocaleString() ?? '-'}</span>
+              <span className="stat-value">{formatRank(data.overall_rank)}</span>
             </div>
             <div className="stat-card">
               <span className="stat-label">Total Points</span>
@@ -986,11 +1682,11 @@ function MyTeamView({ data, managerId, setManagerId, onFetch }) {
             </div>
             <div className="stat-card">
               <span className="stat-label">Team Value</span>
-              <span className="stat-value">{(data.total_value / 10).toFixed(1)}m</span>
+              <span className="stat-value">{formatCost(data.total_value)}</span>
             </div>
             <div className="stat-card">
               <span className="stat-label">ITB</span>
-              <span className="stat-value">{(data.bank / 10).toFixed(1)}m</span>
+              <span className="stat-value">{formatCost(data.bank)}</span>
             </div>
           </div>
           <PitchView squad={data.squad} showCaptain={true} />
@@ -1002,52 +1698,84 @@ function MyTeamView({ data, managerId, setManagerId, onFetch }) {
 
 function CaptaincyView({ data }) {
   const { sortKey, sortDir, toggle, sorted } = useSort('captain_value')
-  const rows = sorted(data)
+  const [selectedPlayer, setSelectedPlayer] = useState(null)
+  const [search, setSearch] = useState('')
+
+  const filtered = useMemo(() => {
+    if (!search) return data
+    const q = search.toLowerCase()
+    return data.filter(p => p.web_name.toLowerCase().includes(q) || p.team?.toLowerCase().includes(q))
+  }, [data, search])
+
+  const rows = sorted(filtered)
   const S = (props) => <SortTh {...props} sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
 
-  if (!data.length) return <div className="empty">Loading captaincy picks...</div>
+  if (!data.length) return <EmptyState icon="👑" title="Loading captaincy picks" message="Computing haul probabilities and captain values..." />
+
+  const capCsvCols = [
+    { label: 'Player', get: p => p.web_name },
+    { label: 'Pos', get: p => p.position },
+    { label: 'Team', get: p => p.team },
+    { label: 'Own%', get: p => (p.ownership || 0).toFixed(1) },
+    { label: 'xP', get: p => p.xp.toFixed(2) },
+    { label: 'Capt Value', get: p => p.captain_value.toFixed(2) },
+    { label: 'P(Haul)', get: p => (p.p_haul * 100).toFixed(1) },
+  ]
 
   return (
     <div>
       <p className="captaincy-explainer">
-        Captain Value = 2×xP + 3×P(haul) + 1.5×(1 − ownership%). Rewards haul upside and low-ownership differentials.
+        Captain Value = 2×xP + 3×P(haul) + 1.5×(1 − ownership%). Diff Val = xP × (1 − own%). High diff = rank-moving potential.
       </p>
-      <table className="data-table">
-        <thead>
-          <tr>
-            <th>#</th>
-            <S label="Player" field="web_name" />
-            <S label="Pos" field="position" />
-            <S label="Team" field="team" />
-            <S label="Opp" field="opponent" />
-            <S label="Own%" field="ownership" />
-            <S label="xP" field="xp" />
-            <S label="2×xP" field="captain_xp" />
-            <S label="P(Haul)" field="p_haul" />
-            <S label="Capt Value" field="captain_value" />
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((p, i) => (
-            <tr key={p.player_id} className={i < 3 ? 'top-pick' : ''}>
-              <td>{i + 1}</td>
-              <td className="player-name">{p.web_name}</td>
-              <td>{p.position}</td>
-              <td>{p.team}</td>
-              <td>{p.opponent}{p.opponent ? (p.is_home ? ' (H)' : ' (A)') : ''}</td>
-              <td className={p.ownership >= 50 ? 'own-high' : p.ownership <= 10 ? 'own-low' : ''}>
-                {(p.ownership || 0).toFixed(1)}%
-              </td>
-              <td>{p.xp.toFixed(2)}</td>
-              <td>{p.captain_xp.toFixed(2)}</td>
-              <td className={p.p_haul >= 0.25 ? 'haul-high' : p.p_haul >= 0.15 ? 'haul-mid' : ''}>
-                {(p.p_haul * 100).toFixed(1)}%
-              </td>
-              <td className="captain-value">{p.captain_value.toFixed(2)}</td>
+      <div className="view-toolbar">
+        <SearchInput value={search} onChange={setSearch} />
+        <button className="toolbar-btn" onClick={() => exportCSV(rows, capCsvCols, 'fpl-captaincy.csv')}>
+          Export CSV
+        </button>
+      </div>
+      <div className="table-scroll">
+        <table className="data-table sticky-header">
+          <thead>
+            <tr>
+              <th>#</th>
+              <S label="Player" field="web_name" />
+              <S label="Pos" field="position" />
+              <S label="Team" field="team" />
+              <S label="Opp" field="opponent" />
+              <S label="Own%" field="ownership" />
+              <S label="xP" field="xp" />
+              <S label="Diff Val" field="differential_value" />
+              <S label="2×xP" field="captain_xp" />
+              <S label="Capt Diff" field="captain_diff" />
+              <S label="P(Haul)" field="p_haul" />
+              <S label="Capt Value" field="captain_value" />
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {rows.map((p, i) => (
+              <tr key={p.player_id} className={i < 3 ? 'top-pick' : ''}>
+                <td>{i + 1}</td>
+                <td className="player-name clickable" onClick={() => setSelectedPlayer(p)}>{p.web_name}</td>
+                <td>{p.position}</td>
+                <td>{p.team}</td>
+                <td>{p.opponent}{p.opponent ? (p.is_home ? ' (H)' : ' (A)') : ''}</td>
+                <td className={p.ownership >= 50 ? 'own-high' : p.ownership <= 10 ? 'own-low' : ''}>
+                  {(p.ownership || 0).toFixed(1)}%
+                </td>
+                <td>{p.xp.toFixed(2)}</td>
+                <td className={p.differential_value >= 3 ? 'diff-high' : p.differential_value >= 1.5 ? 'diff-mid' : ''}>{(p.differential_value || 0).toFixed(2)}</td>
+                <td>{p.captain_xp.toFixed(2)}</td>
+                <td className={p.captain_diff >= 5 ? 'diff-high' : p.captain_diff >= 2.5 ? 'diff-mid' : ''}>{(p.captain_diff || 0).toFixed(2)}</td>
+                <td className={p.p_haul >= 0.25 ? 'haul-high' : p.p_haul >= 0.15 ? 'haul-mid' : ''}>
+                  {(p.p_haul * 100).toFixed(1)}%
+                </td>
+                <td className="captain-value">{p.captain_value.toFixed(2)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {selectedPlayer && <PlayerDetailModal player={selectedPlayer} onClose={() => setSelectedPlayer(null)} />}
     </div>
   )
 }
@@ -1088,7 +1816,7 @@ function TransfersView({ data, managerId, setManagerId, freeTransfers, setFreeTr
             </div>
             <div className="stat-card">
               <span className="stat-label">ITB</span>
-              <span className="stat-value">{(data.bank / 10).toFixed(1)}m</span>
+              <span className="stat-value">{formatCost(data.bank)}</span>
             </div>
             <div className="stat-card">
               <span className="stat-label">Free Transfers</span>
@@ -1121,12 +1849,12 @@ function TransfersView({ data, managerId, setManagerId, freeTransfers, setFreeTr
                   <td className="name out-player">{s.out_name}</td>
                   <td>{s.out_team}</td>
                   <td>{s.out_xp.toFixed(1)}</td>
-                  <td>{(s.out_cost / 10).toFixed(1)}</td>
+                  <td>{formatCost(s.out_cost)}</td>
                   <td className="arrow-cell">&rarr;</td>
                   <td className="name in-player">{s.in_name}</td>
                   <td>{s.in_team}</td>
                   <td className="xp">{s.in_xp.toFixed(1)}</td>
-                  <td>{(s.in_cost / 10).toFixed(1)}</td>
+                  <td>{formatCost(s.in_cost)}</td>
                   <td className={s.xp_uplift > 0 ? 'positive' : 'negative'}>
                     {s.xp_uplift > 0 ? '+' : ''}{s.xp_uplift.toFixed(1)}
                   </td>

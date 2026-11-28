@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.db import get_db
 from app.models import Player, Team, Fixture, PlayerFixture, Event
-from app.services.fpl_client import get_manager_picks, get_manager_info
+from app.services.fpl_client import get_manager_picks, get_manager_info, get_live_gw_data
 from analysis.component_models import (
     build_feature_rows, build_next_gw_features, _blend_xp,
     train_live_models, predict_xp_with_models,
@@ -82,6 +82,7 @@ class PlayerXP(BaseModel):
     now_cost: int
     ownership: float
     xp: float
+    differential_value: float = 0.0
     breakdown: dict
     opponent: str = ""
     is_home: bool = False
@@ -117,14 +118,18 @@ def get_xp(db: Session = Depends(get_db)):
         opp = r.get("opponent", "")
         is_home = r.get("is_home", 0) > 0.5
 
+        ownership = float(p.selected_by_percent or 0)
+        diff_val = xp_val * (1 - ownership / 100)
+
         results.append(PlayerXP(
             player_id=pid,
             web_name=p.web_name,
             position=POS_NAMES[p.element_type],
             team=teams.get(p.team, "?"),
             now_cost=p.now_cost,
-            ownership=float(p.selected_by_percent or 0),
+            ownership=ownership,
             xp=xp_val,
+            differential_value=round(diff_val, 2),
             breakdown=xp_breakdown,
             opponent=opp,
             is_home=is_home,
@@ -328,6 +333,9 @@ def get_captaincy_picks(
         opp = player_rows[0].get("opponent", "") if player_rows else ""
         is_home = player_rows[0].get("is_home", 0) > 0.5 if player_rows else False
 
+        diff_val = xp * (1 - ownership / 100)
+        captain_diff = captain_xp * (1 - ownership / 100)
+
         results.append({
             "player_id": pid,
             "web_name": p.web_name,
@@ -338,6 +346,8 @@ def get_captaincy_picks(
             "p_haul": round(p_haul, 3),
             "ownership": round(ownership, 1),
             "captain_value": round(captain_value, 2),
+            "differential_value": round(diff_val, 2),
+            "captain_diff": round(captain_diff, 2),
             "opponent": opp,
             "is_home": is_home,
         })
@@ -377,6 +387,8 @@ async def get_my_team(manager_id: int, db: Session = Depends(get_db)):
         p = players_db.get(pid)
         if not p:
             continue
+        own = float(p.selected_by_percent or 0)
+        xp_val = round(player_xps.get(pid, 0), 2)
         squad.append({
             "player_id": pid,
             "web_name": p.web_name,
@@ -384,7 +396,9 @@ async def get_my_team(manager_id: int, db: Session = Depends(get_db)):
             "element_type": p.element_type,
             "team": teams_map.get(p.team, "?"),
             "cost": p.now_cost,
-            "xp": round(player_xps.get(pid, 0), 2),
+            "xp": xp_val,
+            "ownership": round(own, 1),
+            "differential_value": round(xp_val * (1 - own / 100), 2),
             "total_points": p.total_points,
             "is_captain": pick["is_captain"],
             "is_vice_captain": pick["is_vice_captain"],
@@ -406,6 +420,169 @@ async def get_my_team(manager_id: int, db: Session = Depends(get_db)):
         "bank": info.get("last_deadline_bank", 0),
         "total_value": total_value,
         "starting_xp": round(starting_xp, 2),
+        "squad": squad,
+    }
+
+
+@router.get("/live-team/{manager_id}")
+async def get_live_team(manager_id: int, db: Session = Depends(get_db)):
+    """Live GW tracker — actual points accumulating alongside pre-match xP."""
+    latest_finished = (
+        db.query(Event.id)
+        .filter(Event.finished == True, Event.data_checked == True)
+        .order_by(Event.id.desc())
+        .first()
+    )
+    if not latest_finished:
+        return {"error": "No finished gameweeks"}
+    next_gw_ev = (
+        db.query(Event)
+        .filter(Event.id == latest_finished[0] + 1)
+        .first()
+    )
+    if next_gw_ev and not next_gw_ev.finished:
+        current_gw = next_gw_ev.id
+    else:
+        current_gw = latest_finished[0]
+
+    try:
+        info = await get_manager_info(manager_id)
+        picks_data = await get_manager_picks(manager_id, current_gw)
+        live_data = await get_live_gw_data(current_gw)
+    except Exception as e:
+        return {"error": f"Could not fetch live data: {e}"}
+
+    live_stats = {}
+    for el in live_data.get("elements", []):
+        live_stats[el["id"]] = el.get("stats", {})
+
+    entry_history = picks_data.get("entry_history", {})
+    picks = picks_data["picks"]
+    players_db = {p.id: p for p in db.query(Player).all()}
+    teams_map = {t.id: t.short_name for t in db.query(Team).all()}
+
+    _, player_xps, _ = _compute_all_xp(db)
+
+    gw_fixtures = (
+        db.query(Fixture)
+        .filter(Fixture.event == current_gw)
+        .all()
+    )
+    fixture_status = {}
+    for f in gw_fixtures:
+        fixture_status[f.team_h] = {
+            "opponent": teams_map.get(f.team_a, "?"),
+            "is_home": True,
+            "finished": f.finished,
+            "started": f.finished or (f.kickoff_time is not None),
+            "score": f"{f.team_h_score or 0}-{f.team_a_score or 0}" if f.finished or f.team_h_score is not None else None,
+        }
+        fixture_status[f.team_a] = {
+            "opponent": teams_map.get(f.team_h, "?"),
+            "is_home": False,
+            "finished": f.finished,
+            "started": f.finished or (f.kickoff_time is not None),
+            "score": f"{f.team_h_score or 0}-{f.team_a_score or 0}" if f.finished or f.team_h_score is not None else None,
+        }
+
+    squad = []
+    for pick in picks:
+        pid = pick["element"]
+        p = players_db.get(pid)
+        if not p:
+            continue
+        stats = live_stats.get(pid, {})
+        fix = fixture_status.get(p.team, {})
+        live_pts = stats.get("total_points", 0)
+        live_mins = stats.get("minutes", 0)
+        live_goals = stats.get("goals_scored", 0)
+        live_assists = stats.get("assists", 0)
+        live_cs = stats.get("clean_sheets", 0)
+        live_bonus = stats.get("bonus", 0)
+        live_saves = stats.get("saves", 0)
+        live_yc = stats.get("yellow_cards", 0)
+        live_rc = stats.get("red_cards", 0)
+        live_bps = stats.get("bps", 0)
+
+        multiplier = pick["multiplier"]
+        effective_pts = live_pts * multiplier
+        own = float(p.selected_by_percent or 0)
+        xp_val = round(player_xps.get(pid, 0), 2)
+
+        squad.append({
+            "player_id": pid,
+            "web_name": p.web_name,
+            "position": POS_NAMES.get(p.element_type, "?"),
+            "element_type": p.element_type,
+            "team": teams_map.get(p.team, "?"),
+            "cost": p.now_cost,
+            "xp": xp_val,
+            "ownership": round(own, 1),
+            "differential_value": round(xp_val * (1 - own / 100), 2),
+            "live_points": live_pts,
+            "effective_points": effective_pts,
+            "is_captain": pick["is_captain"],
+            "is_vice_captain": pick["is_vice_captain"],
+            "multiplier": multiplier,
+            "starting": pick["position"] <= 11,
+            "bench_order": pick["position"] - 11 if pick["position"] > 11 else 0,
+            "opponent": fix.get("opponent", ""),
+            "is_home": fix.get("is_home", False),
+            "match_started": fix.get("started", False),
+            "match_finished": fix.get("finished", False),
+            "match_score": fix.get("score"),
+            "live_stats": {
+                "minutes": live_mins,
+                "goals": live_goals,
+                "assists": live_assists,
+                "clean_sheet": live_cs,
+                "bonus": live_bonus,
+                "saves": live_saves,
+                "yellow_cards": live_yc,
+                "red_cards": live_rc,
+                "bps": live_bps,
+            },
+        })
+
+    squad.sort(key=lambda s: (not s["starting"], s["bench_order"], s["element_type"]))
+
+    total_live = sum(s["effective_points"] for s in squad if s["starting"])
+    total_xp = sum(
+        s["xp"] * s["multiplier"] for s in squad if s["starting"]
+    )
+    bench_pts = sum(s["live_points"] for s in squad if not s["starting"])
+
+    auto_subs = []
+    starters = [s for s in squad if s["starting"]]
+    bench = [s for s in squad if not s["starting"]]
+    for st in starters:
+        if st["live_stats"]["minutes"] == 0 and st["match_finished"]:
+            for b in bench:
+                if b["live_stats"]["minutes"] > 0 and b not in [a["in"] for a in auto_subs]:
+                    auto_subs.append({
+                        "out": st["web_name"],
+                        "in": b["web_name"],
+                        "in_points": b["live_points"],
+                    })
+                    break
+
+    all_finished = all(s["match_finished"] for s in squad)
+    any_started = any(s["match_started"] for s in squad)
+
+    return {
+        "manager_name": f"{info.get('player_first_name', '')} {info.get('player_last_name', '')}".strip(),
+        "team_name": info.get("name", ""),
+        "gameweek": current_gw,
+        "total_live_points": total_live,
+        "total_xp": round(total_xp, 2),
+        "bench_points": bench_pts,
+        "auto_subs": auto_subs,
+        "is_live": any_started and not all_finished,
+        "all_finished": all_finished,
+        "overall_rank": info.get("summary_overall_rank"),
+        "gw_rank": entry_history.get("rank"),
+        "gw_points": entry_history.get("points"),
+        "total_points": info.get("summary_overall_points"),
         "squad": squad,
     }
 
@@ -448,6 +625,8 @@ async def get_pick_team(
         p = players_db.get(pid)
         if not p:
             continue
+        own = float(p.selected_by_percent or 0)
+        xp_val = round(player_xps.get(pid, 0), 2)
         squad.append({
             "player_id": pid,
             "web_name": p.web_name,
@@ -455,7 +634,9 @@ async def get_pick_team(
             "element_type": p.element_type,
             "team": teams_map.get(p.team, "?"),
             "cost": p.now_cost,
-            "xp": round(player_xps.get(pid, 0), 2),
+            "xp": xp_val,
+            "ownership": round(own, 1),
+            "differential_value": round(xp_val * (1 - own / 100), 2),
             "total_points": p.total_points,
             "is_captain": pick["is_captain"],
             "is_vice_captain": pick["is_vice_captain"],
