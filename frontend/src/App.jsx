@@ -1,15 +1,23 @@
 import { useState, useEffect, useMemo, useRef, useCallback, useLayoutEffect } from 'react'
 import { ScatterChart, Scatter, XAxis, YAxis, CartesianGrid, Tooltip as RTooltip, ResponsiveContainer, BarChart, Bar, Cell, LineChart, Line } from 'recharts'
+import { LayoutDashboard, Target, Crown, Users, Activity, TrendingUp, Zap, Radio, Grid3x3, User, ArrowLeftRight, Calendar, CalendarDays, BarChart3, ChevronLeft, ChevronRight, Menu, Sun, Moon, UserCircle, LogOut, Trophy } from 'lucide-react'
 import './App.css'
 
-const API = 'http://localhost:8002/api'
+const API = 'http://localhost:8081/api'
 const POS_MAP = { 1: 'GK', 2: 'DEF', 3: 'MID', 4: 'FWD' }
-const POS_COLORS = { GK: '#f0a030', DEF: '#00d68f', MID: '#4dabf7', FWD: '#ff6b6b' }
+const POS_COLORS = { GK: '#d4a017', DEF: '#16a34a', MID: '#2563eb', FWD: '#dc2626' }
+const SHIRT_COLORS = { GK: '#d4a017', DEF: '#16a34a', MID: '#2563eb', FWD: '#dc2626' }
+
+const SIGNAL_LABELS = {
+  injured: 'Injured', doubtful: 'Doubtful', suspended: 'Suspended',
+  lucky_sell: 'Lucky', unlucky_buy: 'Unlucky', lucky: 'Lucky', unlucky: 'Unlucky',
+  rising: 'Rising', falling: 'Falling', differential: 'Diff',
+}
 
 const NAV_ICONS = {
-  xp: '⟐', captaincy: '♛', squad: '⬡', form: '◎', risers: '↗',
-  momentum: '⇡', live: '●', pickteam: '⊞', myteam: '♟', transfers: '⇄',
-  planner: '◈', allfix: '◧', fixtures: '▦',
+  dashboard: LayoutDashboard, xp: Target, captaincy: Crown, squad: Users, form: Activity, risers: TrendingUp,
+  momentum: Zap, live: Radio, pickteam: Grid3x3, myteam: User, transfers: ArrowLeftRight,
+  planner: Calendar, allfix: CalendarDays, fixtures: BarChart3,
 }
 
 function formatCost(tenths) {
@@ -108,7 +116,7 @@ function SkeletonTable({ cols = 6, rows = 8 }) {
   )
 }
 
-function EmptyState({ icon = '📊', title, message, action, onAction }) {
+function EmptyState({ icon = '—', title, message, action, onAction }) {
   return (
     <div className="empty-state">
       <div className="empty-icon">{icon}</div>
@@ -180,6 +188,35 @@ function SearchInput({ value, onChange, placeholder = 'Search players...' }) {
       />
       {value && <button className="search-clear" onClick={() => onChange('')}>×</button>}
     </div>
+  )
+}
+
+function SignalSelect({ value, onChange }) {
+  return (
+    <div className="signal-select-wrap">
+      <span>Signal:</span>
+      <select value={value} onChange={e => onChange(e.target.value)}>
+        <option value="auto">Auto (priority)</option>
+        <option value="injured">Injured</option>
+        <option value="doubtful">Doubtful</option>
+        <option value="lucky_sell">Lucky (sell)</option>
+        <option value="unlucky_buy">Unlucky (buy)</option>
+        <option value="rising">Rising</option>
+        <option value="falling">Falling</option>
+        <option value="differential">Differential</option>
+        <option value="none">None</option>
+      </select>
+    </div>
+  )
+}
+
+function ShirtSVG({ color }) {
+  return (
+    <svg viewBox="0 0 48 44" fill="none" xmlns="http://www.w3.org/2000/svg">
+      <path d="M16 0L11 3L3 8L0 17L9 20L12 13L12 44L36 44L36 13L39 20L48 17L45 8L37 3L32 0L28 5C26 7 22 7 20 5Z" fill={color}/>
+      <path d="M20 5C22 7 26 7 28 5" stroke="rgba(0,0,0,0.15)" strokeWidth="1" fill="none"/>
+      <path d="M12 13L9 20M36 13L39 20" stroke="rgba(0,0,0,0.1)" strokeWidth="0.5"/>
+    </svg>
   )
 }
 
@@ -271,7 +308,7 @@ function CompareModal({ players, onClose }) {
   )
 }
 
-function PlayerDetailModal({ player, onClose, allPlayers }) {
+function PlayerDetailModal({ player, onClose, allPlayers = [] }) {
   const ref = useRef()
 
   useEffect(() => {
@@ -300,7 +337,15 @@ function PlayerDetailModal({ player, onClose, allPlayers }) {
     { label: 'Bonus', value: bd.bonus || 0 },
   ].filter(c => c.value > 0)
 
-  const barColors = ['#6c5ce7', '#4dabf7', '#00d68f', '#f0a030', '#ff6b6b', '#ffc048']
+  const barColors = ['#0d9488', '#3b82f6', '#16a34a', '#d97706', '#dc2626', '#f59e0b']
+
+  const pos = player.position || POS_MAP[player.element_type]
+  const samePos = allPlayers.filter(p => (p.position || POS_MAP[p.element_type]) === pos)
+  const posRank = samePos.filter(p => (p.xp || 0) > (player.xp || 0)).length + 1
+  const similar = samePos
+    .filter(p => p.player_id !== player.player_id)
+    .sort((a, b) => Math.abs((a.xp || 0) - (player.xp || 0)) - Math.abs((b.xp || 0) - (player.xp || 0)))
+    .slice(0, 3)
 
   return (
     <div className="modal-backdrop">
@@ -309,10 +354,9 @@ function PlayerDetailModal({ player, onClose, allPlayers }) {
 
         <div className="pd-header">
           <div className="pd-name-row">
-            <span className={`pos pos-${player.position || POS_MAP[player.element_type]}`}>
-              {player.position || POS_MAP[player.element_type]}
-            </span>
+            <span className={`pos pos-${pos}`}>{pos}</span>
             <h2>{player.web_name}</h2>
+            {samePos.length > 0 && <span className="pd-pos-rank">#{posRank} {pos}</span>}
           </div>
           <div className="pd-meta">
             <span>{player.team}</span>
@@ -347,19 +391,34 @@ function PlayerDetailModal({ player, onClose, allPlayers }) {
             <h4>xP Breakdown</h4>
             <ResponsiveContainer width="100%" height={180}>
               <BarChart data={components} layout="vertical" margin={{ left: 50, right: 20, top: 5, bottom: 5 }}>
-                <XAxis type="number" tick={{ fill: '#5c6478', fontSize: 11 }} axisLine={false} tickLine={false} />
-                <YAxis type="category" dataKey="label" tick={{ fill: '#b4bcd0', fontSize: 12 }} axisLine={false} tickLine={false} width={50} />
+                <XAxis type="number" tick={{ fill: 'var(--text-muted)', fontSize: 11 }} axisLine={false} tickLine={false} />
+                <YAxis type="category" dataKey="label" tick={{ fill: 'var(--text)', fontSize: 12 }} axisLine={false} tickLine={false} width={50} />
                 <Bar dataKey="value" radius={[0, 4, 4, 0]} barSize={20}>
                   {components.map((_, i) => (
                     <Cell key={i} fill={barColors[i % barColors.length]} />
                   ))}
                 </Bar>
                 <RTooltip
-                  contentStyle={{ background: '#1a1e2a', border: '1px solid #1e2233', borderRadius: 8, color: '#e4e8f0', fontSize: 12 }}
+                  contentStyle={{ background: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: 8, color: 'var(--text-h)', fontSize: 12 }}
                   formatter={(v) => [v.toFixed(2), 'Points']}
                 />
               </BarChart>
             </ResponsiveContainer>
+          </div>
+        )}
+
+        {similar.length > 0 && (
+          <div className="pd-similar">
+            <h4>Similar Players</h4>
+            <div className="pd-similar-list">
+              {similar.map(s => (
+                <div key={s.player_id} className="pd-similar-item">
+                  <span className="pd-similar-name">{s.web_name}</span>
+                  <span className="pd-similar-team">{s.team}</span>
+                  <span className="pd-similar-xp">{(s.xp || 0).toFixed(2)} xP</span>
+                </div>
+              ))}
+            </div>
           </div>
         )}
       </div>
@@ -367,8 +426,77 @@ function PlayerDetailModal({ player, onClose, allPlayers }) {
   )
 }
 
+function DashboardView({ xpData, captaincyData, risersData, allFixtures, currentGw, onNavigate }) {
+  const topXp = xpData.length ? [...xpData].sort((a, b) => b.xp - a.xp)[0] : null
+  const topCaptain = captaincyData.length ? [...captaincyData].sort((a, b) => b.captain_value - a.captain_value)[0] : null
+  const topDiff = xpData.length ? [...xpData].sort((a, b) => (b.differential_value || 0) - (a.differential_value || 0))[0] : null
+  const topRiser = risersData.length ? [...risersData].sort((a, b) => (b.adjusted_score || 0) - (a.adjusted_score || 0))[0] : null
+  const gwFixtures = currentGw ? allFixtures.filter(f => f.event === currentGw) : []
+
+  return (
+    <div className="dashboard-view">
+      <div className="dashboard-cards">
+        <div className="dash-card" onClick={() => onNavigate('xp')}>
+          <span className="dash-card-label">Top xP</span>
+          <span className="dash-card-value">{topXp ? topXp.web_name : '—'}</span>
+          <span className="dash-card-sub">{topXp ? `${topXp.xp.toFixed(2)} xP · ${topXp.team}` : 'Loading...'}</span>
+        </div>
+        <div className="dash-card" onClick={() => onNavigate('captaincy')}>
+          <span className="dash-card-label">Best Captain</span>
+          <span className="dash-card-value">{topCaptain ? topCaptain.web_name : '—'}</span>
+          <span className="dash-card-sub">{topCaptain ? `${topCaptain.captain_value.toFixed(2)} CV · P(haul) ${(topCaptain.p_haul * 100).toFixed(0)}%` : 'Loading...'}</span>
+        </div>
+        <div className="dash-card" onClick={() => onNavigate('xp')}>
+          <span className="dash-card-label">Top Differential</span>
+          <span className="dash-card-value">{topDiff ? topDiff.web_name : '—'}</span>
+          <span className="dash-card-sub">{topDiff ? `${(topDiff.differential_value || 0).toFixed(2)} diff · ${(topDiff.ownership || 0).toFixed(0)}% owned` : 'Loading...'}</span>
+        </div>
+        <div className="dash-card" onClick={() => onNavigate('risers')}>
+          <span className="dash-card-label">Top Riser</span>
+          <span className="dash-card-value">{topRiser ? topRiser.web_name : '—'}</span>
+          <span className="dash-card-sub">{topRiser ? `${(topRiser.adjusted_score || 0).toFixed(4)} adj · ${topRiser.signal}` : 'Loading...'}</span>
+        </div>
+      </div>
+
+      {gwFixtures.length > 0 && (
+        <div className="dashboard-fixtures">
+          <h3>GW{currentGw} Fixtures</h3>
+          <div className="dash-fixture-grid">
+            {gwFixtures.map(f => (
+              <div key={f.id} className="dash-fixture-chip">
+                <span className={`dash-fix-side fdr-${f.fdr_home || 3}`}>{f.team_h}</span>
+                <span className="dash-fix-vs">{f.finished ? `${f.team_h_score}-${f.team_a_score}` : 'vs'}</span>
+                <span className={`dash-fix-side fdr-${f.fdr_away || 3}`}>{f.team_a}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div className="dashboard-links">
+        <h3>Quick Links</h3>
+        <div className="dash-link-grid">
+          {[
+            { id: 'xp', label: 'Expected Points', Icon: Target },
+            { id: 'captaincy', label: 'Captain Picks', Icon: Crown },
+            { id: 'form', label: 'Form vs Luck', Icon: Activity },
+            { id: 'risers', label: 'Rising Players', Icon: TrendingUp },
+            { id: 'momentum', label: 'Team Momentum', Icon: Zap },
+            { id: 'fixtures', label: 'FDR Calendar', Icon: BarChart3 },
+          ].map(link => (
+            <button key={link.id} className="dash-link-btn" onClick={() => onNavigate(link.id)}>
+              <link.Icon size={18} strokeWidth={1.5} className="dash-link-icon" />
+              <span>{link.label}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+  )
+}
+
 function App() {
-  const [tab, setTab] = useState('xp')
+  const [tab, setTab] = useState('dashboard')
   const [xpData, setXpData] = useState([])
   const [formData, setFormData] = useState([])
   const [risersData, setRisersData] = useState([])
@@ -388,7 +516,71 @@ function App() {
   const [plannerHorizon, setPlannerHorizon] = useState(5)
   const [managerId, setManagerId] = useState(localStorage.getItem('fpl_manager_id') || '')
   const [loading, setLoading] = useState(false)
+  const [error, setError] = useState(null)
   const [posFilter, setPosFilter] = useState('ALL')
+  const [theme, setTheme] = useState(() => { try { return localStorage.getItem('fpl_theme') || 'dark' } catch { return 'dark' } })
+  const [showTicker, setShowTicker] = useState(true)
+  const [currentGw, setCurrentGw] = useState(null)
+  const [managerProfile, setManagerProfile] = useState(null)
+  const [showAccountMenu, setShowAccountMenu] = useState(false)
+  const [accountIdInput, setAccountIdInput] = useState('')
+  const accountRef = useRef(null)
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme)
+    try { localStorage.setItem('fpl_theme', theme) } catch {}
+  }, [theme])
+
+  useEffect(() => {
+    fetch(`${API}/analytics/fixtures`).then(r => r.json()).then(data => {
+      setAllFixtures(data)
+      const upcoming = data.filter(f => !f.finished && f.event)
+      if (upcoming.length) setCurrentGw(Math.min(...upcoming.map(f => f.event)))
+    }).catch(() => {})
+  }, [])
+
+  useEffect(() => {
+    if (managerId) {
+      fetch(`${API}/analytics/manager-info/${managerId}`)
+        .then(r => r.json())
+        .then(data => { if (!data.error) setManagerProfile(data) })
+        .catch(() => {})
+    }
+  }, [managerId])
+
+  useEffect(() => {
+    if (!showAccountMenu) return
+    function handler(e) { if (accountRef.current && !accountRef.current.contains(e.target)) setShowAccountMenu(false) }
+    document.addEventListener('mousedown', handler)
+    return () => document.removeEventListener('mousedown', handler)
+  }, [showAccountMenu])
+
+  const linkAccount = () => {
+    const id = accountIdInput.trim()
+    if (!id) return
+    setManagerId(id)
+    try { localStorage.setItem('fpl_manager_id', id) } catch {}
+    setAccountIdInput('')
+    fetch(`${API}/analytics/manager-info/${id}`)
+      .then(r => r.json())
+      .then(data => {
+        if (!data.error) {
+          setManagerProfile(data)
+          showToast(`Linked to ${data.manager_name}`, 'success')
+        } else {
+          showToast('Manager not found', 'error')
+        }
+      })
+      .catch(() => showToast('Failed to fetch manager info', 'error'))
+    setShowAccountMenu(false)
+  }
+
+  const unlinkAccount = () => {
+    setManagerId('')
+    setManagerProfile(null)
+    try { localStorage.removeItem('fpl_manager_id') } catch {}
+    setShowAccountMenu(false)
+  }
 
   const [minOwnership, setMinOwnership] = useState(1.0)
   const [minStartRate, setMinStartRate] = useState(0.3)
@@ -397,13 +589,16 @@ function App() {
 
   const fetchData = async (endpoint, setter) => {
     setLoading(true)
+    setError(null)
     try {
       const r = await fetch(`${API}/analytics/${endpoint}`)
+      if (!r.ok) throw new Error(`${endpoint}: ${r.status} ${r.statusText}`)
       const data = await r.json()
       setter(data)
       showToast(`${endpoint.replace(/-/g, ' ')} loaded`, 'success')
     } catch (e) {
       console.error(e)
+      setError(`Failed to load ${endpoint.replace(/-/g, ' ')}`)
       showToast('Failed to load data', 'error')
     }
     setLoading(false)
@@ -411,6 +606,7 @@ function App() {
 
   const fetchFiltered = async (endpoint, setter) => {
     setLoading(true)
+    setError(null)
     try {
       const params = new URLSearchParams({
         min_ownership: minOwnership,
@@ -418,10 +614,12 @@ function App() {
         min_appearances: minAppearances,
       })
       const r = await fetch(`${API}/analytics/${endpoint}?${params}`)
+      if (!r.ok) throw new Error(`${endpoint}: ${r.status} ${r.statusText}`)
       const data = await r.json()
       setter(data)
     } catch (e) {
       console.error(e)
+      setError(`Failed to load ${endpoint.replace(/-/g, ' ')}`)
       showToast('Failed to load data', 'error')
     }
     setLoading(false)
@@ -508,6 +706,11 @@ function App() {
   }
 
   useEffect(() => {
+    if (tab === 'dashboard') {
+      if (xpData.length === 0) fetchData('xp', setXpData)
+      if (captaincyData.length === 0) fetchData('captaincy', setCaptaincyData)
+      if (risersData.length === 0) fetchFiltered('risers', setRisersData)
+    }
     if (tab === 'xp' && xpData.length === 0) fetchData('xp', setXpData)
     if (tab === 'form') fetchFiltered('form-vs-luck', setFormData)
     if (tab === 'risers') fetchFiltered('risers', setRisersData)
@@ -519,12 +722,17 @@ function App() {
     }
     if (tab === 'allfix' && allFixtures.length === 0) fetchData('fixtures', setAllFixtures)
     if (tab === 'captaincy' && captaincyData.length === 0) fetchData('captaincy', setCaptaincyData)
+    if (tab === 'myteam' && !myTeamData && managerId) fetchMyTeam()
+    if (tab === 'pickteam' && !pickTeamData && managerId) fetchPickTeam()
+    if (tab === 'live' && !liveData && managerId) fetchLiveTeam()
+    if (tab === 'transfers' && !transfersData && managerId) fetchTransfers()
   }, [tab, minOwnership, minStartRate, minAppearances])
 
   const sections = [
     {
       title: 'Model',
       items: [
+        { id: 'dashboard', label: 'Dashboard' },
         { id: 'xp', label: 'Expected Points' },
         { id: 'captaincy', label: 'Captaincy' },
         { id: 'squad', label: 'Optimal Squad' },
@@ -573,47 +781,131 @@ function App() {
 
   return (
     <div className={`layout ${sidebarOpen ? '' : 'sidebar-is-collapsed'}`}>
-      <aside className={`sidebar ${sidebarOpen ? 'open' : 'collapsed'}`}>
-        <div className="sidebar-header">
-          <div className="sidebar-brand">
-            <span className="brand-icon">⚡</span>
-            {sidebarOpen && <span className="brand-text">FPL Analytics</span>}
+      <header className="topbar">
+        <div className="topbar-left">
+          <div className="topbar-brand">
+            <span className="brand-icon">xP</span>
+            <span className="brand-text">FPL Analytics</span>
           </div>
           <button className="sidebar-toggle" onClick={() => setSidebarOpen(o => !o)}>
-            {sidebarOpen ? '◀' : '▶'}
+            {sidebarOpen ? <ChevronLeft size={16} strokeWidth={1.5} /> : <ChevronRight size={16} strokeWidth={1.5} />}
           </button>
-        </div>
-
-        <nav className="sidebar-nav">
-          {sections.map(section => (
-            <div key={section.title} className="nav-section">
-              {sidebarOpen && <div className="nav-section-title">{section.title}</div>}
-              {section.items.map(item => (
+          <button className="sidebar-toggle-mobile" onClick={() => setSidebarOpen(o => !o)}><Menu size={18} strokeWidth={1.5} /></button>
+          {currentSection && (
+            <nav className="topbar-nav">
+              {currentSection.items.map(item => (
                 <button
                   key={item.id}
-                  className={`nav-item ${tab === item.id ? 'active' : ''}`}
+                  className={`topbar-tab ${tab === item.id ? 'active' : ''}`}
                   onClick={() => setTab(item.id)}
-                  title={item.label}
                 >
-                  <span className="nav-icon">{NAV_ICONS[item.id] || '·'}</span>
-                  {sidebarOpen && <span className="nav-label">{item.label}</span>}
+                  {item.label}
                 </button>
               ))}
-            </div>
-          ))}
+            </nav>
+          )}
+        </div>
+        <div className="topbar-right">
+          {currentGw && (
+            <button className="topbar-gw" onClick={() => setTab('allfix')} title="View fixtures">
+              GW{currentGw}
+            </button>
+          )}
+          <button className="theme-toggle" onClick={() => setTheme(t => t === 'dark' ? 'light' : 'dark')} title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}>
+            {theme === 'dark' ? <Sun size={16} strokeWidth={1.5} /> : <Moon size={16} strokeWidth={1.5} />}
+          </button>
+          <div className="account-wrapper" ref={accountRef}>
+            <button className="account-btn" onClick={() => setShowAccountMenu(o => !o)} title={managerProfile ? managerProfile.manager_name : 'Link FPL account'}>
+              {managerProfile ? (
+                <span className="account-avatar">{managerProfile.manager_name.charAt(0).toUpperCase()}</span>
+              ) : (
+                <UserCircle size={18} strokeWidth={1.5} />
+              )}
+            </button>
+            {showAccountMenu && (
+              <div className="account-dropdown">
+                {managerProfile ? (
+                  <>
+                    <div className="account-info">
+                      <span className="account-greeting">Hello, {managerProfile.manager_name.split(' ')[0]}</span>
+                      <span className="account-team">{managerProfile.team_name}</span>
+                      <div className="account-stats">
+                        <span><Trophy size={12} strokeWidth={1.5} /> {managerProfile.overall_points} pts</span>
+                        <span>Rank {formatRank(managerProfile.overall_rank)}</span>
+                      </div>
+                    </div>
+                    <button className="account-action" onClick={unlinkAccount}>
+                      <LogOut size={14} strokeWidth={1.5} /> Unlink account
+                    </button>
+                  </>
+                ) : (
+                  <div className="account-link-form">
+                    <span className="account-link-label">Enter your FPL Manager ID</span>
+                    <div className="account-link-row">
+                      <input
+                        className="account-link-input"
+                        value={accountIdInput}
+                        onChange={e => setAccountIdInput(e.target.value)}
+                        placeholder="e.g. 123456"
+                        onKeyDown={e => e.key === 'Enter' && linkAccount()}
+                        autoFocus
+                      />
+                      <button className="account-link-btn" onClick={linkAccount}>Link</button>
+                    </div>
+                    <span className="account-link-hint">Find it in the URL of your FPL team page</span>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </header>
+
+      <div className="layout-body">
+      {sidebarOpen && <div className="sidebar-backdrop" onClick={() => setSidebarOpen(false)} />}
+      <aside className={`sidebar ${sidebarOpen ? 'open' : 'collapsed'}`}>
+        <nav className="sidebar-nav">
+          {sections.map(section => {
+            const isActiveSection = section.items.some(i => i.id === tab)
+            return (
+              <div key={section.title} className={`nav-section ${isActiveSection ? 'nav-section-active' : ''}`}>
+                {sidebarOpen && <div className="nav-section-title">{section.title}</div>}
+                {section.items.map(item => (
+                  <button
+                    key={item.id}
+                    className={`nav-item ${tab === item.id ? 'active' : ''}`}
+                    onClick={() => { setTab(item.id); if (window.innerWidth <= 768) setSidebarOpen(false); }}
+                    title={item.label}
+                  >
+                    {(() => { const Icon = NAV_ICONS[item.id]; return Icon ? <Icon size={18} strokeWidth={1.5} className="nav-icon" /> : <span className="nav-icon">·</span> })()}
+                    {sidebarOpen && <span className="nav-label">{item.label}</span>}
+                  </button>
+                ))}
+              </div>
+            )
+          })}
         </nav>
       </aside>
 
       <div className="main-area">
-        <header className="topbar">
-          <div className="topbar-left">
-            <button className="sidebar-toggle-mobile" onClick={() => setSidebarOpen(o => !o)}>☰</button>
-            <h1 className="page-title">
-              {sections.flatMap(s => s.items).find(i => i.id === tab)?.label}
-            </h1>
-            {currentSection && <span className="page-breadcrumb">{currentSection.title}</span>}
+        <h1 className="page-title page-title-mobile-only">
+          {sections.flatMap(s => s.items).find(i => i.id === tab)?.label}
+        </h1>
+
+        {showTicker && allFixtures.length > 0 && currentGw && (
+          <div className="fixture-ticker">
+            <div className="ticker-scroll">
+              {allFixtures.filter(f => f.event === currentGw).map(f => (
+                <span key={f.id} className="ticker-chip">
+                  <span className={`ticker-side fdr-${f.fdr_home || 3}`}>{f.team_h}</span>
+                  <span className="ticker-vs">{f.finished ? `${f.team_h_score}-${f.team_a_score}` : 'vs'}</span>
+                  <span className={`ticker-side fdr-${f.fdr_away || 3}`}>{f.team_a}</span>
+                </span>
+              ))}
+            </div>
+            <button className="ticker-close" onClick={() => setShowTicker(false)}>×</button>
           </div>
-        </header>
+        )}
 
         <main className="content">
           {['xp', 'form', 'risers'].includes(tab) && (
@@ -651,7 +943,18 @@ function App() {
           )}
 
           {loading && <SkeletonTable cols={['xp','captaincy','form','risers','momentum'].includes(tab) ? 8 : 5} />}
+          {error && !loading && <ErrorCard message={error} onRetry={() => setError(null)} />}
 
+          {tab === 'dashboard' && (
+            <DashboardView
+              xpData={xpData}
+              captaincyData={captaincyData}
+              risersData={risersData}
+              allFixtures={allFixtures}
+              currentGw={currentGw}
+              onNavigate={setTab}
+            />
+          )}
           {tab === 'xp' && <XPTable data={filterByPos(xpData)} />}
           {tab === 'allfix' && <AllFixturesView fixtures={allFixtures} />}
           {tab === 'fixtures' && <FixturesView fdr={fdrData} rankings={rankingsData} />}
@@ -712,21 +1015,22 @@ function App() {
           )}
         </main>
       </div>
+      </div>
 
       <nav className="mobile-bottom-nav">
         {[
-          { id: 'xp', label: 'xP', icon: '⟐' },
-          { id: 'captaincy', label: 'Captain', icon: '♛' },
-          { id: 'live', label: 'Live', icon: '●' },
-          { id: 'pickteam', label: 'Pick', icon: '⊞' },
-          { id: 'transfers', label: 'Transfers', icon: '⇄' },
+          { id: 'xp', label: 'xP', Icon: Target },
+          { id: 'captaincy', label: 'Captain', Icon: Crown },
+          { id: 'live', label: 'Live', Icon: Radio },
+          { id: 'pickteam', label: 'Pick', Icon: Grid3x3 },
+          { id: 'transfers', label: 'Transfers', Icon: ArrowLeftRight },
         ].map(item => (
           <button
             key={item.id}
             className={`bottom-nav-item ${tab === item.id ? 'active' : ''}`}
             onClick={() => setTab(item.id)}
           >
-            <span className="bottom-nav-icon">{item.icon}</span>
+            <item.Icon size={18} strokeWidth={1.5} className="bottom-nav-icon" />
             <span className="bottom-nav-label">{item.label}</span>
           </button>
         ))}
@@ -737,19 +1041,18 @@ function App() {
   )
 }
 
-const FDR_BG = {
-  1: '#375523', 2: '#01fc7a', 3: '#e7e7e7', 4: '#ff1751', 5: '#80072d',
-}
-const FDR_TEXT = {
-  1: '#c8e6c9', 2: '#1a1d27', 3: '#1a1d27', 4: '#fff', 5: '#fca5a5',
+function ErrorCard({ message, onRetry }) {
+  return (
+    <div className="error-card">
+      <span className="error-card-msg">{message}</span>
+      {onRetry && <button className="error-card-retry" onClick={onRetry}>Retry</button>}
+    </div>
+  )
 }
 
 function FdrCell({ fdr, label }) {
   return (
-    <td className="fdr-cell" style={{
-      background: FDR_BG[fdr] || FDR_BG[3],
-      color: FDR_TEXT[fdr] || FDR_TEXT[3],
-    }}>
+    <td className={`fdr-cell fdr-${fdr || 3}`}>
       {label}
     </td>
   )
@@ -798,7 +1101,7 @@ function AllFixturesView({ fixtures }) {
         <div className="fdr-key" style={{ marginBottom: 12 }}>
           <span className="fdr-key-label">Difficulty:</span>
           {[1,2,3,4,5].map(n => (
-            <span key={n} className="fdr-key-item" style={{ background: FDR_BG[n], color: FDR_TEXT[n] }}>{n}</span>
+            <span key={n} className={`fdr-key-item fdr-${n}`}>{n}</span>
           ))}
           <span className="fdr-key-desc">1=easy &rarr; 5=hard</span>
         </div>
@@ -814,7 +1117,7 @@ function AllFixturesView({ fixtures }) {
                 <div className="fixture-team home">
                   <span className="fixture-team-name">{f.team_h}</span>
                   {isUpcoming && f.fdr_home && (
-                    <span className="fixture-fdr" style={{ background: FDR_BG[f.fdr_home], color: FDR_TEXT[f.fdr_home] }}>
+                    <span className={`fixture-fdr fdr-${f.fdr_home}`}>
                       {f.fdr_home}
                     </span>
                   )}
@@ -827,7 +1130,7 @@ function AllFixturesView({ fixtures }) {
                 </div>
                 <div className="fixture-team away">
                   {isUpcoming && f.fdr_away && (
-                    <span className="fixture-fdr" style={{ background: FDR_BG[f.fdr_away], color: FDR_TEXT[f.fdr_away] }}>
+                    <span className={`fixture-fdr fdr-${f.fdr_away}`}>
                       {f.fdr_away}
                     </span>
                   )}
@@ -845,8 +1148,9 @@ function AllFixturesView({ fixtures }) {
 function FixturesView({ fdr, rankings }) {
   const { sortKey, sortDir, toggle, sorted } = useSort('rank')
   const S = (props) => <SortTh {...props} sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
+  const [teamFilter, setTeamFilter] = useState('')
+  const [fdrSortBy, setFdrSortBy] = useState('sum')
 
-  // Build FDR grid: team -> [{event, opponent, home/away, fdr}]
   const teamFixtures = useMemo(() => {
     const map = {}
     for (const f of fdr) {
@@ -864,57 +1168,75 @@ function FixturesView({ fdr, rankings }) {
 
   const allEvents = useMemo(() => {
     const evts = [...new Set(fdr.map(f => f.event))].sort((a, b) => a - b)
-    return evts.slice(0, 5)
+    return evts.slice(0, 10)
   }, [fdr])
 
-  const teamNames = useMemo(() =>
-    Object.keys(teamFixtures).sort((a, b) => a.localeCompare(b)),
-    [teamFixtures]
-  )
+  const teamRows = useMemo(() => {
+    let names = Object.keys(teamFixtures)
+    if (teamFilter) {
+      const q = teamFilter.toLowerCase()
+      names = names.filter(n => n.toLowerCase().includes(q))
+    }
+    return names.map(name => {
+      const tf = teamFixtures[name]
+      const sum = allEvents.reduce((acc, gw) => {
+        const m = tf.fixtures.find(f => f.event === gw)
+        return acc + (m ? m.fdr : 3)
+      }, 0)
+      return { name, tf, sum }
+    }).sort((a, b) => fdrSortBy === 'sum' ? a.sum - b.sum : a.name.localeCompare(b.name))
+  }, [teamFixtures, allEvents, teamFilter, fdrSortBy])
 
   return (
     <div className="fixtures-view">
       <div className="fdr-key">
         <span className="fdr-key-label">FDR Key:</span>
         {[1,2,3,4,5].map(n => (
-          <span key={n} className="fdr-key-item" style={{ background: FDR_BG[n], color: FDR_TEXT[n] }}>{n}</span>
+          <span key={n} className={`fdr-key-item fdr-${n}`}>{n}</span>
         ))}
         <span className="fdr-key-desc">1=easy, 5=hard</span>
       </div>
 
       <h3>Fixture Difficulty — Next {allEvents.length} GWs</h3>
+      <div className="view-toolbar">
+        <SearchInput value={teamFilter} onChange={setTeamFilter} placeholder="Filter teams..." />
+        <button className={`toolbar-btn ${fdrSortBy === 'sum' ? 'active' : ''}`} onClick={() => setFdrSortBy(s => s === 'sum' ? 'name' : 'sum')}>
+          Sort: {fdrSortBy === 'sum' ? 'Easiest' : 'A-Z'}
+        </button>
+      </div>
       <div className="fdr-grid-wrapper">
         <table className="fdr-grid">
           <thead>
             <tr>
               <th>Team</th>
               {allEvents.map(gw => <th key={gw}>GW{gw}</th>)}
+              <th className="fdr-sum-header">Sum</th>
             </tr>
           </thead>
           <tbody>
-            {teamNames.map(name => {
-              const tf = teamFixtures[name]
-              return (
-                <tr key={name}>
-                  <td className="name fdr-team">{name}</td>
-                  {allEvents.map(gw => {
-                    const match = tf.fixtures.find(f => f.event === gw)
-                    if (!match) return <td key={gw} className="fdr-cell fdr-blank">-</td>
-                    return (
-                      <FdrCell key={gw} fdr={match.fdr}
-                        label={`${match.opponent} (${match.side})`}
-                      />
-                    )
-                  })}
-                </tr>
-              )
-            })}
+            {teamRows.map(({ name, tf, sum }) => (
+              <tr key={name}>
+                <td className="name fdr-team">{name}</td>
+                {allEvents.map(gw => {
+                  const match = tf.fixtures.find(f => f.event === gw)
+                  if (!match) return <td key={gw} className="fdr-cell fdr-blank">-</td>
+                  return (
+                    <FdrCell key={gw} fdr={match.fdr}
+                      label={`${match.opponent} (${match.side})`}
+                    />
+                  )
+                })}
+                <td className={`fdr-sum ${sum <= allEvents.length * 2.5 ? 'fdr-sum-easy' : sum >= allEvents.length * 3.5 ? 'fdr-sum-hard' : ''}`}>
+                  {sum}
+                </td>
+              </tr>
+            ))}
           </tbody>
         </table>
       </div>
 
       <h3>Team Rankings</h3>
-      <table>
+      <table className="data-table">
         <thead>
           <tr>
             <S label="#" field="rank" />
@@ -946,7 +1268,7 @@ function FixturesView({ fdr, rankings }) {
   )
 }
 
-function PitchView({ squad, showCaptain = false }) {
+function PitchView({ squad, showCaptain = false, signalFilter = 'auto' }) {
   const starters = squad.filter(p => p.starting)
   const bench = squad.filter(p => !p.starting)
 
@@ -955,25 +1277,41 @@ function PitchView({ squad, showCaptain = false }) {
   const mid = starters.filter(p => p.element_type === 3)
   const fwd = starters.filter(p => p.element_type === 4)
 
-  const PlayerCard = ({ p }) => (
-    <div className={`pitch-player pos-bg-${p.position || POS_MAP[p.element_type]}`}>
-      <div className="pitch-shirt">
-        {showCaptain && p.is_captain && <span className="captain-badge">C</span>}
-        {showCaptain && p.is_vice_captain && <span className="captain-badge vc">V</span>}
-      </div>
-      <div className="pitch-name">{p.web_name}</div>
-      <div className="pitch-info">
-        <span className="pitch-xp">{p.xp.toFixed(1)}</span>
-        <span className="pitch-cost">{formatCost(p.cost)}</span>
-      </div>
-      {p.ownership != null && (
-        <div className="pitch-eo">
-          <span className={`pitch-own ${p.ownership <= 10 ? 'own-low' : p.ownership >= 50 ? 'own-high' : ''}`}>{p.ownership.toFixed(0)}%</span>
-          <span className={`pitch-diff ${p.differential_value >= 3 ? 'diff-high' : p.differential_value >= 1.5 ? 'diff-mid' : ''}`}>D:{p.differential_value.toFixed(1)}</span>
+  const PlayerCard = ({ p }) => {
+    const pos = p.position || POS_MAP[p.element_type]
+    const shirtColor = p.team_color || SHIRT_COLORS[pos] || '#666'
+    const signal = signalFilter === 'none' ? null : signalFilter === 'auto' ? p.signal : (p.signal === signalFilter ? p.signal : null)
+    return (
+      <div className={`pitch-player pos-bg-${pos}`}>
+        <div className="pitch-shirt">
+          {showCaptain && p.is_captain && <span className="captain-badge">C</span>}
+          {showCaptain && p.is_vice_captain && <span className="captain-badge vc">V</span>}
+          <ShirtSVG color={shirtColor} />
         </div>
-      )}
-    </div>
-  )
+        <div className="pitch-name">{p.web_name}</div>
+        <div className="pitch-info">
+          <span className="pitch-xp">{p.xp.toFixed(1)}</span>
+          <span className="pitch-cost">{formatCost(p.cost)}</span>
+        </div>
+        {p.opponent && (
+          <div className="pitch-fixture">
+            <span className={`pitch-fixture-badge fdr-${p.fdr || 3}`}>
+              {p.opponent} {p.is_home ? '(H)' : '(A)'}
+            </span>
+          </div>
+        )}
+        {signal && SIGNAL_LABELS[signal] && (
+          <span className={`pitch-signal signal-${signal}`}>{SIGNAL_LABELS[signal]}</span>
+        )}
+        {p.ownership != null && (
+          <div className="pitch-eo">
+            <span className={`pitch-own ${p.ownership <= 10 ? 'own-low' : p.ownership >= 50 ? 'own-high' : ''}`}>{p.ownership.toFixed(0)}%</span>
+            <span className={`pitch-diff ${p.differential_value >= 3 ? 'diff-high' : p.differential_value >= 1.5 ? 'diff-mid' : ''}`}>D:{p.differential_value.toFixed(1)}</span>
+          </div>
+        )}
+      </div>
+    )
+  }
 
   return (
     <div className="pitch">
@@ -1009,11 +1347,11 @@ function DifferentialScatter({ data }) {
       <h4 className="chart-title">xP vs Ownership — Differential Quadrant</h4>
       <ResponsiveContainer width="100%" height={300}>
         <ScatterChart margin={{ top: 10, right: 20, bottom: 10, left: 10 }}>
-          <CartesianGrid strokeDasharray="3 3" stroke="#1e2233" />
-          <XAxis dataKey="ownership" name="Ownership" unit="%" tick={{ fill: '#5c6478', fontSize: 11 }} axisLine={{ stroke: '#1e2233' }} />
-          <YAxis dataKey="xp" name="xP" tick={{ fill: '#5c6478', fontSize: 11 }} axisLine={{ stroke: '#1e2233' }} />
+          <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
+          <XAxis dataKey="ownership" name="Ownership" unit="%" tick={{ fill: 'var(--text-muted)', fontSize: 11 }} axisLine={{ stroke: 'var(--border)' }} />
+          <YAxis dataKey="xp" name="xP" tick={{ fill: 'var(--text-muted)', fontSize: 11 }} axisLine={{ stroke: 'var(--border)' }} />
           <RTooltip
-            contentStyle={{ background: '#1a1e2a', border: '1px solid #1e2233', borderRadius: 8, color: '#e4e8f0', fontSize: 12 }}
+            contentStyle={{ background: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: 8, color: 'var(--text-h)', fontSize: 12 }}
             formatter={(v, name) => [typeof v === 'number' ? v.toFixed(2) : v, name]}
             labelFormatter={() => ''}
             content={({ payload }) => {
@@ -1021,10 +1359,10 @@ function DifferentialScatter({ data }) {
               const d = payload[0]?.payload
               if (!d) return null
               return (
-                <div style={{ background: '#1a1e2a', border: '1px solid #1e2233', borderRadius: 8, padding: '8px 12px', color: '#e4e8f0', fontSize: 12 }}>
-                  <div style={{ fontWeight: 600, marginBottom: 4 }}>{d.name}</div>
+                <div style={{ background: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: 8, padding: '8px 12px', color: 'var(--text-h)', fontSize: 12 }}>
+                  <div style={{ fontWeight: 500, marginBottom: 4 }}>{d.name}</div>
                   <div>xP: {d.xp.toFixed(2)} · Own: {d.ownership.toFixed(1)}%</div>
-                  <div style={{ color: '#00d68f' }}>Diff: {d.diff.toFixed(2)}</div>
+                  <div style={{ color: 'var(--green)' }}>Diff: {d.diff.toFixed(2)}</div>
                 </div>
               )
             }}
@@ -1091,7 +1429,7 @@ function XPTable({ data }) {
     { label: 'Assists', get: p => p.breakdown.assists.toFixed(1) },
   ]
 
-  if (!data.length && !rows.length) return <EmptyState icon="📊" title="No xP data" message="Expected points will appear once the model runs for the current gameweek." />
+  if (!data.length && !rows.length) return <EmptyState icon="—" title="No xP data" message="Expected points will appear once the model runs for the current gameweek." />
 
   return (
     <>
@@ -1113,7 +1451,7 @@ function XPTable({ data }) {
       {showChart && <DifferentialScatter data={filtered} />}
 
       <div className="table-scroll">
-        <table className="sticky-header">
+        <table className="data-table sticky-header">
           <thead>
             <tr>
               <th className="th-check"></th>
@@ -1162,7 +1500,7 @@ function XPTable({ data }) {
         </table>
       </div>
 
-      {selectedPlayer && <PlayerDetailModal player={selectedPlayer} onClose={() => setSelectedPlayer(null)} />}
+      {selectedPlayer && <PlayerDetailModal player={selectedPlayer} onClose={() => setSelectedPlayer(null)} allPlayers={data} />}
       {showCompare && comparePlayers.length >= 2 && <CompareModal players={comparePlayers} onClose={() => setShowCompare(false)} />}
     </>
   )
@@ -1170,17 +1508,65 @@ function XPTable({ data }) {
 
 function FormTable({ data }) {
   const { sortKey, sortDir, toggle, sorted } = useSort('overperformance_p90')
+  const [showChart, setShowChart] = useState(false)
 
   const filtered = data.filter(d => d.element_type !== 1)
   const rows = sorted(filtered).slice(0, 50)
   const S = (props) => <SortTh {...props} sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
 
-  if (!data.length) return <EmptyState icon="🎯" title="No form data" message="Adjust filters or wait for enough fixtures to calculate form vs luck." />
+  if (!data.length) return <EmptyState icon="—" title="No form data" message="Adjust filters or wait for enough fixtures to calculate form vs luck." />
 
   const flagged = rows.filter(p => (p.value_signal || p.signal) === 'overperforming').slice(0, 3)
 
+  const chartData = filtered.slice(0, 60).map(p => ({
+    name: p.web_name,
+    overperformance: p.overperformance_p90,
+    xp: p.xp || 0,
+    pos: POS_MAP[p.element_type],
+  }))
+
   return (
     <>
+      <div className="view-toolbar">
+        <button className={`toolbar-btn ${showChart ? 'active' : ''}`} onClick={() => setShowChart(c => !c)}>
+          {showChart ? 'Hide Chart' : 'Chart'}
+        </button>
+      </div>
+
+      {showChart && (
+        <div className="chart-container">
+          <h4 className="chart-title">Form vs Luck — Overperformance per 90 vs xP</h4>
+          <ResponsiveContainer width="100%" height={300}>
+            <ScatterChart margin={{ top: 10, right: 20, bottom: 10, left: 10 }}>
+              <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
+              <XAxis dataKey="overperformance" name="Over/90" tick={{ fill: 'var(--text-muted)', fontSize: 11 }} axisLine={{ stroke: 'var(--border)' }} />
+              <YAxis dataKey="xp" name="xP" tick={{ fill: 'var(--text-muted)', fontSize: 11 }} axisLine={{ stroke: 'var(--border)' }} />
+              <RTooltip content={({ payload }) => {
+                if (!payload?.length) return null
+                const d = payload[0]?.payload
+                if (!d) return null
+                return (
+                  <div style={{ background: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: 8, padding: '8px 12px', color: 'var(--text-h)', fontSize: 12 }}>
+                    <div style={{ fontWeight: 600 }}>{d.name} ({d.pos})</div>
+                    <div>Over/90: {d.overperformance > 0 ? '+' : ''}{d.overperformance.toFixed(3)}</div>
+                    <div>xP: {d.xp.toFixed(2)}</div>
+                  </div>
+                )
+              }} />
+              <Scatter data={chartData.filter(d => d.pos === 'DEF')} fill={POS_COLORS.DEF} name="DEF" opacity={0.8} />
+              <Scatter data={chartData.filter(d => d.pos === 'MID')} fill={POS_COLORS.MID} name="MID" opacity={0.8} />
+              <Scatter data={chartData.filter(d => d.pos === 'FWD')} fill={POS_COLORS.FWD} name="FWD" opacity={0.8} />
+            </ScatterChart>
+          </ResponsiveContainer>
+          <div className="chart-legend">
+            {['DEF','MID','FWD'].map(pos => (
+              <span key={pos} className="legend-item"><span className="legend-dot" style={{ background: POS_COLORS[pos] }} />{pos}</span>
+            ))}
+            <span className="legend-hint">Right = overperforming (regression risk), Left = underperforming (upside)</span>
+          </div>
+        </div>
+      )}
+
       {flagged.length > 0 && (
         <div className="alert-banner alert-warn">
           <span className="alert-icon">⚠</span>
@@ -1188,7 +1574,7 @@ function FormTable({ data }) {
         </div>
       )}
       <div className="table-scroll">
-        <table>
+        <table className="data-table">
           <thead>
             <tr>
               <S label="Player" field="web_name" />
@@ -1227,15 +1613,49 @@ function FormTable({ data }) {
 
 function RisersTable({ data }) {
   const { sortKey, sortDir, toggle, sorted } = useSort('adjusted_score')
+  const [showChart, setShowChart] = useState(false)
   const rows = sorted(data).slice(0, 50)
   const S = (props) => <SortTh {...props} sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
 
-  if (!data.length) return <EmptyState icon="📈" title="No risers data" message="Adjust filters or wait for enough gameweeks to detect rising players." />
+  if (!data.length) return <EmptyState icon="—" title="No risers data" message="Adjust filters or wait for enough gameweeks to detect rising players." />
 
   const hotRisers = rows.filter(p => p.signal === 'rising').slice(0, 3)
+  const riserChartData = [...data].sort((a, b) => (b.adjusted_score || 0) - (a.adjusted_score || 0)).slice(0, 15).map(p => ({
+    name: p.web_name,
+    score: p.adjusted_score || 0,
+    signal: p.signal,
+  }))
 
   return (
     <>
+      <div className="view-toolbar">
+        <button className={`toolbar-btn ${showChart ? 'active' : ''}`} onClick={() => setShowChart(c => !c)}>
+          {showChart ? 'Hide Chart' : 'Chart'}
+        </button>
+      </div>
+
+      {showChart && (
+        <div className="chart-container">
+          <h4 className="chart-title">Top 15 Risers — Adjusted Score</h4>
+          <ResponsiveContainer width="100%" height={320}>
+            <BarChart data={riserChartData} layout="vertical" margin={{ left: 80, right: 20, top: 5, bottom: 5 }}>
+              <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
+              <XAxis type="number" tick={{ fill: 'var(--text-muted)', fontSize: 11 }} axisLine={false} tickLine={false} />
+              <YAxis type="category" dataKey="name" tick={{ fill: 'var(--text)', fontSize: 11 }} axisLine={false} tickLine={false} width={80} />
+              <Bar dataKey="score" radius={[0, 4, 4, 0]} barSize={16}>
+                {riserChartData.map((d, i) => (
+                  <Cell key={i} fill={d.signal === 'rising' ? '#00d68f' : d.signal === 'falling' ? '#ff6b6b' : '#5c6478'} />
+                ))}
+              </Bar>
+              <RTooltip
+                contentStyle={{ background: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: 8, color: 'var(--text-h)', fontSize: 12 }}
+                formatter={(v) => [v.toFixed(4), 'Adj Score']}
+              />
+            </BarChart>
+          </ResponsiveContainer>
+        </div>
+      )}
+
       {hotRisers.length > 0 && (
         <div className="alert-banner alert-info">
           <span className="alert-icon">🔥</span>
@@ -1243,7 +1663,7 @@ function RisersTable({ data }) {
         </div>
       )}
       <div className="table-scroll">
-        <table>
+        <table className="data-table">
           <thead>
         <tr>
           <S label="Player" field="web_name" />
@@ -1290,14 +1710,54 @@ function RisersTable({ data }) {
 
 function MomentumTable({ data }) {
   const { sortKey, sortDir, toggle, sorted } = useSort('overall_momentum')
+  const [showChart, setShowChart] = useState(false)
   const rows = sorted(data)
   const S = (props) => <SortTh {...props} sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
 
-  if (!data.length) return <EmptyState icon="📊" title="No momentum data" message="Team momentum is calculated from recent xG data." />
+  if (!data.length) return <EmptyState icon="—" title="No momentum data" message="Team momentum is calculated from recent xG data." />
+
+  const momChartData = [...data].sort((a, b) => b.overall_momentum - a.overall_momentum).map(m => ({
+    name: m.team_name,
+    attack: m.attack_momentum,
+    defence: m.defence_momentum,
+    overall: m.overall_momentum,
+    signal: m.signal,
+  }))
 
   return (
+    <>
+      <div className="view-toolbar">
+        <button className={`toolbar-btn ${showChart ? 'active' : ''}`} onClick={() => setShowChart(c => !c)}>
+          {showChart ? 'Hide Chart' : 'Chart'}
+        </button>
+      </div>
+
+      {showChart && (
+        <div className="chart-container">
+          <h4 className="chart-title">Team Momentum — Attack vs Defence</h4>
+          <ResponsiveContainer width="100%" height={Math.max(400, momChartData.length * 28)}>
+            <BarChart data={momChartData} layout="vertical" margin={{ left: 50, right: 20, top: 5, bottom: 5 }}>
+              <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
+              <XAxis type="number" tick={{ fill: 'var(--text-muted)', fontSize: 11 }} axisLine={false} tickLine={false} />
+              <YAxis type="category" dataKey="name" tick={{ fill: 'var(--text)', fontSize: 11 }} axisLine={false} tickLine={false} width={50} />
+              <Bar dataKey="attack" fill="#ff6b6b" name="Attack" barSize={10} radius={[0, 4, 4, 0]} />
+              <Bar dataKey="defence" fill="#4dabf7" name="Defence" barSize={10} radius={[0, 4, 4, 0]} />
+              <RTooltip
+                contentStyle={{ background: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: 8, color: 'var(--text-h)', fontSize: 12 }}
+                formatter={(v, name) => [(v > 0 ? '+' : '') + v.toFixed(3), name]}
+              />
+            </BarChart>
+          </ResponsiveContainer>
+          <div className="chart-legend">
+            <span className="legend-item"><span className="legend-dot" style={{ background: '#ff6b6b' }} />Attack</span>
+            <span className="legend-item"><span className="legend-dot" style={{ background: '#4dabf7' }} />Defence</span>
+            <span className="legend-hint">Positive = improving vs season average</span>
+          </div>
+        </div>
+      )}
+
     <div className="table-scroll">
-    <table>
+    <table className="data-table">
       <thead>
         <tr>
           <S label="Team" field="team_name" />
@@ -1334,6 +1794,7 @@ function MomentumTable({ data }) {
       </tbody>
     </table>
     </div>
+    </>
   )
 }
 
@@ -1369,6 +1830,7 @@ function SquadView({ data }) {
 }
 
 function LiveGWView({ data, managerId, setManagerId, polling, setPolling, onFetch }) {
+  const [signalFilter, setSignalFilter] = useState('auto')
   const starters = data?.squad?.filter(s => s.starting) || []
   const bench = data?.squad?.filter(s => !s.starting) || []
 
@@ -1388,6 +1850,7 @@ function LiveGWView({ data, managerId, setManagerId, polling, setPolling, onFetc
           {p.is_captain && <span className="captain-badge">C</span>}
           {p.is_vice_captain && <span className="captain-badge vc">V</span>}
           {playing && !finished && <span className="live-pulse" />}
+          <ShirtSVG color={p.team_color || SHIRT_COLORS[p.position] || '#666'} />
         </div>
         <div className="pitch-name">{p.web_name}</div>
         <div className="live-points-row">
@@ -1397,20 +1860,27 @@ function LiveGWView({ data, managerId, setManagerId, polling, setPolling, onFetc
           </span>
         </div>
         <div className="live-stats-mini">
-          {p.live_stats.goals > 0 && <span title="Goals">⚽{p.live_stats.goals}</span>}
-          {p.live_stats.assists > 0 && <span title="Assists">🅰️{p.live_stats.assists}</span>}
-          {p.live_stats.clean_sheet > 0 && <span title="Clean Sheet">🛡️</span>}
+          {p.live_stats.goals > 0 && <span title="Goals">G:{p.live_stats.goals}</span>}
+          {p.live_stats.assists > 0 && <span title="Assists">A:{p.live_stats.assists}</span>}
+          {p.live_stats.clean_sheet > 0 && <span title="Clean Sheet">CS</span>}
           {p.live_stats.bonus > 0 && <span title="Bonus" className="live-bonus">+{p.live_stats.bonus}</span>}
-          {p.live_stats.yellow_cards > 0 && <span title="Yellow Card">🟨</span>}
-          {p.live_stats.red_cards > 0 && <span title="Red Card">🟥</span>}
+          {p.live_stats.yellow_cards > 0 && <span title="Yellow Card" style={{color: '#f59e0b'}}>YC</span>}
+          {p.live_stats.red_cards > 0 && <span title="Red Card" style={{color: '#ef4444'}}>RC</span>}
         </div>
         <div className="live-fixture-info">
           {p.opponent} {p.is_home ? '(H)' : '(A)'}
           {p.match_score && <span className="live-score-mini"> {p.match_score}</span>}
         </div>
+        {(() => {
+          const sig = signalFilter === 'none' ? null : signalFilter === 'auto' ? p.signal : (p.signal === signalFilter ? p.signal : null)
+          return sig && SIGNAL_LABELS[sig] ? <span className={`pitch-signal signal-${sig}`}>{SIGNAL_LABELS[sig]}</span> : null
+        })()}
         {p.ownership != null && (
           <div className="pitch-eo">
-            <span className={`pitch-own ${p.ownership <= 10 ? 'own-low' : p.ownership >= 50 ? 'own-high' : ''}`}>{p.ownership.toFixed(0)}%</span>
+            <span className={`pitch-own ${(p.effective_ownership || p.ownership) <= 10 ? 'own-low' : (p.effective_ownership || p.ownership) >= 50 ? 'own-high' : ''}`}
+              title={p.effective_ownership ? `EO: ${p.effective_ownership}%` : `Owned: ${p.ownership}%`}>
+              {p.effective_ownership ? `EO ${p.effective_ownership.toFixed(0)}%` : `${p.ownership.toFixed(0)}%`}
+            </span>
             <span className={`pitch-diff ${p.differential_value >= 3 ? 'diff-high' : p.differential_value >= 1.5 ? 'diff-mid' : ''}`}>D:{p.differential_value.toFixed(1)}</span>
           </div>
         )}
@@ -1419,7 +1889,7 @@ function LiveGWView({ data, managerId, setManagerId, polling, setPolling, onFetc
   }
 
   return (
-    <div className="live-view">
+    <div className="view live-view">
       <div className="manager-input">
         <input
           type="text"
@@ -1445,7 +1915,7 @@ function LiveGWView({ data, managerId, setManagerId, polling, setPolling, onFetc
             <div className="squad-summary">
               <div className="stat-card">
                 <span className="stat-label">{data.team_name}</span>
-                <span className="stat-value" style={{ fontSize: 16 }}>{data.manager_name}</span>
+                <span className="stat-value stat-value-sm">{data.manager_name}</span>
               </div>
               <div className="stat-card live-total-card">
                 <span className="stat-label">GW{data.gameweek} Live</span>
@@ -1462,13 +1932,13 @@ function LiveGWView({ data, managerId, setManagerId, polling, setPolling, onFetc
               {data.overall_rank && (
                 <div className="stat-card">
                   <span className="stat-label">Overall Rank</span>
-                  <span className="stat-value" style={{ fontSize: 16 }}>{formatRank(data.overall_rank)}</span>
+                  <span className="stat-value stat-value-sm">{formatRank(data.overall_rank)}</span>
                 </div>
               )}
               {data.gw_rank && (
                 <div className="stat-card">
                   <span className="stat-label">GW Rank</span>
-                  <span className="stat-value" style={{ fontSize: 16 }}>{formatRank(data.gw_rank)}</span>
+                  <span className="stat-value stat-value-sm">{formatRank(data.gw_rank)}</span>
                 </div>
               )}
               {data.total_points && (
@@ -1479,13 +1949,14 @@ function LiveGWView({ data, managerId, setManagerId, polling, setPolling, onFetc
               )}
               <div className="stat-card">
                 <span className="stat-label">Status</span>
-                <span className={`stat-value live-status ${data.is_live ? 'is-live' : ''}`} style={{ fontSize: 14 }}>
+                <span className={`stat-value stat-value-sm live-status ${data.is_live ? 'is-live' : ''}`}>
                   {data.is_live ? '● LIVE' : data.all_finished ? 'Finished' : 'Upcoming'}
                 </span>
               </div>
             </div>
           </div>
 
+          <SignalSelect value={signalFilter} onChange={setSignalFilter} />
           <div className="pitch">
             <div className="pitch-field">
               <div className="pitch-row">{fwd.map(p => <LivePlayerCard key={p.player_id} p={p} />)}</div>
@@ -1530,8 +2001,9 @@ function LiveGWView({ data, managerId, setManagerId, polling, setPolling, onFetc
 
 
 function PickTeamView({ data, managerId, setManagerId, freeTransfers, setFreeTransfers, onFetch }) {
+  const [signalFilter, setSignalFilter] = useState('auto')
   return (
-    <div className="myteam-view">
+    <div className="view myteam-view">
       <div className="manager-input">
         <input
           type="text"
@@ -1540,8 +2012,9 @@ function PickTeamView({ data, managerId, setManagerId, freeTransfers, setFreeTra
           onChange={e => setManagerId(e.target.value)}
           onKeyDown={e => e.key === 'Enter' && onFetch()}
         />
-        <label style={{ marginLeft: 12 }}>
-          FTs: <select value={freeTransfers} onChange={e => setFreeTransfers(Number(e.target.value))}>
+        <label className="ft-input">
+          <span>Free Transfers</span>
+          <select value={freeTransfers} onChange={e => setFreeTransfers(Number(e.target.value))}>
             {[0,1,2,3,4,5].map(n => <option key={n} value={n}>{n}</option>)}
           </select>
         </label>
@@ -1555,7 +2028,7 @@ function PickTeamView({ data, managerId, setManagerId, freeTransfers, setFreeTra
           <div className="squad-summary">
             <div className="stat-card">
               <span className="stat-label">Manager</span>
-              <span className="stat-value" style={{ fontSize: 16 }}>{data.manager_name}</span>
+              <span className="stat-value stat-value-sm">{data.manager_name}</span>
             </div>
             <div className="stat-card">
               <span className="stat-label">GW {data.gameweek}</span>
@@ -1563,11 +2036,11 @@ function PickTeamView({ data, managerId, setManagerId, freeTransfers, setFreeTra
             </div>
             <div className="stat-card">
               <span className="stat-label">Captain</span>
-              <span className="stat-value" style={{ fontSize: 16 }}>{data.captain}</span>
+              <span className="stat-value stat-value-sm">{data.captain}</span>
             </div>
             <div className="stat-card">
               <span className="stat-label">Vice</span>
-              <span className="stat-value" style={{ fontSize: 16 }}>{data.vice_captain}</span>
+              <span className="stat-value stat-value-sm">{data.vice_captain}</span>
             </div>
             <div className="stat-card">
               <span className="stat-label">ITB</span>
@@ -1589,12 +2062,13 @@ function PickTeamView({ data, managerId, setManagerId, freeTransfers, setFreeTra
           )}
 
           <h3>Recommended XI</h3>
+          <SignalSelect value={signalFilter} onChange={setSignalFilter} />
           <PitchView squad={data.squad.filter(s => s.recommended_starting).map(s => ({
             ...s, is_captain: s.recommended_captain, is_vice_captain: s.recommended_vice, starting: true
-          }))} showCaptain={true} />
+          }))} showCaptain={true} signalFilter={signalFilter} />
 
           <h3>Bench</h3>
-          <table>
+          <table className="data-table">
             <thead>
               <tr><th>#</th><th>Player</th><th>Pos</th><th>Team</th><th>xP</th></tr>
             </thead>
@@ -1614,7 +2088,7 @@ function PickTeamView({ data, managerId, setManagerId, freeTransfers, setFreeTra
           {data.transfers.length > 0 && (
             <>
               <h3>Top Transfer Suggestions {data.free_transfers > 0 ? `(${data.free_transfers} FT)` : '(-4 hit)'}</h3>
-              <table>
+              <table className="data-table">
                 <thead>
                   <tr><th>Out</th><th>Out xP</th><th>In</th><th>Team</th><th>In xP</th><th>Uplift</th><th>Net</th></tr>
                 </thead>
@@ -1642,8 +2116,9 @@ function PickTeamView({ data, managerId, setManagerId, freeTransfers, setFreeTra
 
 
 function MyTeamView({ data, managerId, setManagerId, onFetch }) {
+  const [signalFilter, setSignalFilter] = useState('auto')
   return (
-    <div className="myteam-view">
+    <div className="view myteam-view">
       <div className="manager-input">
         <input
           type="text"
@@ -1662,11 +2137,11 @@ function MyTeamView({ data, managerId, setManagerId, onFetch }) {
           <div className="squad-summary">
             <div className="stat-card">
               <span className="stat-label">Manager</span>
-              <span className="stat-value" style={{ fontSize: 16 }}>{data.manager_name}</span>
+              <span className="stat-value stat-value-sm">{data.manager_name}</span>
             </div>
             <div className="stat-card">
               <span className="stat-label">Team</span>
-              <span className="stat-value" style={{ fontSize: 16 }}>{data.team_name}</span>
+              <span className="stat-value stat-value-sm">{data.team_name}</span>
             </div>
             <div className="stat-card">
               <span className="stat-label">Overall Rank</span>
@@ -1689,7 +2164,8 @@ function MyTeamView({ data, managerId, setManagerId, onFetch }) {
               <span className="stat-value">{formatCost(data.bank)}</span>
             </div>
           </div>
-          <PitchView squad={data.squad} showCaptain={true} />
+          <SignalSelect value={signalFilter} onChange={setSignalFilter} />
+          <PitchView squad={data.squad} showCaptain={true} signalFilter={signalFilter} />
         </>
       )}
     </div>
@@ -1710,7 +2186,7 @@ function CaptaincyView({ data }) {
   const rows = sorted(filtered)
   const S = (props) => <SortTh {...props} sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
 
-  if (!data.length) return <EmptyState icon="👑" title="Loading captaincy picks" message="Computing haul probabilities and captain values..." />
+  if (!data.length) return <EmptyState icon="—" title="Loading captaincy picks" message="Computing haul probabilities and captain values..." />
 
   const capCsvCols = [
     { label: 'Player', get: p => p.web_name },
@@ -1775,7 +2251,7 @@ function CaptaincyView({ data }) {
           </tbody>
         </table>
       </div>
-      {selectedPlayer && <PlayerDetailModal player={selectedPlayer} onClose={() => setSelectedPlayer(null)} />}
+      {selectedPlayer && <PlayerDetailModal player={selectedPlayer} onClose={() => setSelectedPlayer(null)} allPlayers={data} />}
     </div>
   )
 }
@@ -1783,7 +2259,7 @@ function CaptaincyView({ data }) {
 
 function TransfersView({ data, managerId, setManagerId, freeTransfers, setFreeTransfers, onFetch }) {
   return (
-    <div className="transfers-view">
+    <div className="view transfers-view">
       <div className="manager-input">
         <input
           type="text"
@@ -1824,7 +2300,7 @@ function TransfersView({ data, managerId, setManagerId, freeTransfers, setFreeTr
             </div>
           </div>
 
-          <table className="transfers-table">
+          <table className="data-table transfers-table">
             <thead>
               <tr>
                 <th>#</th>
@@ -1874,13 +2350,15 @@ function TransfersView({ data, managerId, setManagerId, freeTransfers, setFreeTr
 
 function PlannerView({ data, managerId, setManagerId, freeTransfers, setFreeTransfers, horizon, setHorizon, onFetch }) {
   return (
-    <div className="transfers-view">
-      <div style={{ display: 'flex', gap: 12, alignItems: 'center', marginBottom: 16, flexWrap: 'wrap' }}>
-        <label className="ft-input">
-          <span>Manager ID</span>
-          <input value={managerId} onChange={e => setManagerId(e.target.value)}
-            style={{ width: 100 }} placeholder="e.g. 123456" />
-        </label>
+    <div className="view transfers-view">
+      <div className="manager-input">
+        <input
+          type="text"
+          placeholder="Enter FPL Manager ID"
+          value={managerId}
+          onChange={e => setManagerId(e.target.value)}
+          onKeyDown={e => e.key === 'Enter' && onFetch()}
+        />
         <label className="ft-input">
           <span>Free Transfers</span>
           <input type="number" value={freeTransfers} min={0} max={5}
@@ -1894,7 +2372,7 @@ function PlannerView({ data, managerId, setManagerId, freeTransfers, setFreeTran
         <button onClick={onFetch} disabled={!managerId}>Plan Transfers</button>
       </div>
 
-      {data?.error && <div className="error">{data.error}</div>}
+      {data?.error && <div className="error-msg">{data.error}</div>}
 
       {data?.suggestions && (
         <>

@@ -31,6 +31,8 @@ from analysis.team_strength import fit_ratings
 
 ROLLING_WINDOW = 5       # availability/form signals (minutes, starts, CS, cards)
 ROLLING_WINDOW_LONG = 10  # rare events (goals, assists, bonus, xG, xA, saves)
+SIGNAL_RISER_WINDOW = 4  # window for riser score (recent vs baseline)
+SIGNAL_MOMENTUM_WINDOW = 4  # window for team momentum
 
 
 def _build_walkforward_team_ratings(match_xg: list[dict], team_ids: list[int],
@@ -106,6 +108,56 @@ def _opp_form_at_event(history: list[dict], event: int, window: int = 5) -> floa
     recent_xgf = np.mean([m["xg_for"] for m in recent])
     recent_xga = np.mean([m["xg_against"] for m in recent])
     return (recent_xgf - season_xgf) + (season_xga - recent_xga)
+
+
+def _team_momentum_at_event(history: list[dict], event: int,
+                             window: int = SIGNAL_MOMENTUM_WINDOW) -> dict:
+    """Team attack/defence momentum using only matches before `event`."""
+    prior = [m for m in history if m["event"] < event]
+    if len(prior) < window + 2:
+        return {"attack_momentum": 0.0, "defence_momentum": 0.0}
+    recent = prior[-window:]
+    season_xgf = np.mean([m["xg_for"] for m in prior])
+    season_xga = np.mean([m["xg_against"] for m in prior])
+    recent_xgf = np.mean([m["xg_for"] for m in recent])
+    recent_xga = np.mean([m["xg_against"] for m in recent])
+    return {
+        "attack_momentum": recent_xgf - season_xgf,
+        "defence_momentum": season_xga - recent_xga,  # positive = conceding less
+    }
+
+
+def _player_overperformance(played_apps: list) -> float:
+    """Goals+assists vs xG+xA per 90, from played appearances only."""
+    if not played_apps:
+        return 0.0
+    total_mins = sum(a.minutes for a in played_apps)
+    if total_mins == 0:
+        return 0.0
+    p90 = total_mins / 90.0
+    actual_g = sum(a.goals_scored for a in played_apps)
+    actual_a = sum(a.assists for a in played_apps)
+    xg = sum(float(a.expected_goals or 0) for a in played_apps)
+    xa = sum(float(a.expected_assists or 0) for a in played_apps)
+    return ((actual_g - xg) + (actual_a - xa)) / p90
+
+
+def _player_riser_score(prior: list, window: int = SIGNAL_RISER_WINDOW) -> float:
+    """Composite riser score: minutes + starts + xGI trend vs baseline."""
+    if len(prior) < window + 2:
+        return 0.0
+    recent = prior[-window:]
+    earlier = prior[:-window]
+    if not earlier:
+        return 0.0
+    minutes_delta = np.mean([a.minutes for a in recent]) - np.mean([a.minutes for a in earlier])
+    recent_sr = np.mean([1.0 if a.starts > 0 else 0.0 for a in recent])
+    baseline_sr = np.mean([1.0 if a.starts > 0 else 0.0 for a in earlier])
+    recent_played = [a for a in recent if a.minutes > 0]
+    earlier_played = [a for a in earlier if a.minutes > 0]
+    recent_xgi = np.mean([float(a.expected_goal_involvements or 0) for a in recent_played]) if recent_played else 0.0
+    baseline_xgi = np.mean([float(a.expected_goal_involvements or 0) for a in earlier_played]) if earlier_played else 0.0
+    return (minutes_delta / 90.0) * 0.4 + (recent_sr - baseline_sr) * 0.3 + (recent_xgi - baseline_xgi) * 0.3
 
 
 def _build_all_kickoffs(db: Session, fixtures: dict[int, Fixture]) -> dict[int, list]:
@@ -324,6 +376,12 @@ def build_feature_rows(db: Session) -> list[dict]:
                 + W_FATIGUE * rel_fatigue
             )
 
+            # Derived signals (walk-forward safe — only prior data)
+            own_mom = _team_momentum_at_event(own_hist, app.event)
+            opp_mom = _team_momentum_at_event(opp_hist, app.event)
+            overperf = _player_overperformance(played_long)
+            riser = _player_riser_score(prior)
+
             # Long window for rare events (goals, assists, xG, xA, bonus, saves)
             mins_long = [a.minutes for a in played_long]
             per90_long = lambda vals: np.sum(vals) / max(np.sum(mins_long), 1) * 90
@@ -435,6 +493,13 @@ def build_feature_rows(db: Session) -> list[dict]:
                 # Set-piece features
                 "is_pen_taker": 1.0 if player.penalties_order and player.penalties_order <= 2 else 0.0,
                 "is_set_piece_taker": 1.0 if (player.direct_freekicks_order and player.direct_freekicks_order <= 2) or (player.corners_and_indirect_freekicks_order and player.corners_and_indirect_freekicks_order <= 2) else 0.0,
+                # Derived signals (Phase 5)
+                "own_attack_momentum": own_mom["attack_momentum"],
+                "own_defence_momentum": own_mom["defence_momentum"],
+                "opp_attack_momentum": opp_mom["attack_momentum"],
+                "opp_defence_momentum": opp_mom["defence_momentum"],
+                "overperformance_p90": overperf,
+                "riser_score": riser,
                 # Actuals (targets)
                 "minutes_class": minutes_class,
                 "actual_minutes": app.minutes,
@@ -598,6 +663,9 @@ def build_next_gw_features(db: Session, horizon: int = 1) -> list[dict]:
                 1.0 if a.minutes > 0 and a.starts == 0 else 0.0 for a in recent
             ]),
             "mins_std": float(np.std([a.minutes for a in recent])) if len(recent) > 1 else 0.0,
+            # Derived signals (player-level, fixture-independent)
+            "overperformance_p90": _player_overperformance(played_long),
+            "riser_score": _player_riser_score(prior),
         }
 
         # Rotation features (same for all fixtures)
@@ -622,6 +690,7 @@ def build_next_gw_features(db: Session, horizon: int = 1) -> list[dict]:
             own_defence = own_r.get("defence", own_team.defence_rating if own_team and own_team.defence_rating else 1.0)
 
             opp_hist = team_history.get(opp_team_id, [])
+            own_hist = team_history.get(own_team_id, [])
             opp_form = _opp_form_at_event(opp_hist, fixture.event or next_gw)
             rel_fatigue = _relative_fatigue_at_fixture(
                 all_kickoffs.get(own_team_id, []),
@@ -634,6 +703,10 @@ def build_next_gw_features(db: Session, horizon: int = 1) -> list[dict]:
                 + W_FORM * opp_form
                 + W_FATIGUE * rel_fatigue
             )
+
+            # Derived signals (team-level, fixture-specific)
+            own_mom = _team_momentum_at_event(own_hist, fixture.event or next_gw)
+            opp_mom = _team_momentum_at_event(opp_hist, fixture.event or next_gw)
 
             # Congestion features (fixture-specific)
             congestion = _congestion_at_fixture(
@@ -676,6 +749,12 @@ def build_next_gw_features(db: Session, horizon: int = 1) -> list[dict]:
                 # Set-piece features
                 "is_pen_taker": 1.0 if player.penalties_order and player.penalties_order <= 2 else 0.0,
                 "is_set_piece_taker": 1.0 if (player.direct_freekicks_order and player.direct_freekicks_order <= 2) or (player.corners_and_indirect_freekicks_order and player.corners_and_indirect_freekicks_order <= 2) else 0.0,
+                # Derived signals (Phase 5)
+                "own_attack_momentum": own_mom["attack_momentum"],
+                "own_defence_momentum": own_mom["defence_momentum"],
+                "opp_attack_momentum": opp_mom["attack_momentum"],
+                "opp_defence_momentum": opp_mom["defence_momentum"],
+                # overperformance_p90 and riser_score come from **rolling
                 # Opponent info for display
                 "opponent": opp_team.short_name if opp_team else "?",
                 "opponent_id": opp_team_id,
@@ -691,6 +770,7 @@ MINUTES_FEATURES = [
     "sub_rate", "mins_std", "days_since_last", "matches_14d", "is_midweek",
     "pos_competitors", "competitor_avg_mins", "mins_share",
     "cop", "status", "played_rate", "n_prior", "minutes_trend",
+    "riser_score",
 ]
 
 GOALS_FEATURES = [
@@ -699,6 +779,7 @@ GOALS_FEATURES = [
     "opp_form", "relative_fatigue",
     "xg_x_opp_weakness", "goal_threat_home", "involvement_per90",
     "is_pen_taker", "is_set_piece_taker",
+    "own_attack_momentum", "opp_defence_momentum", "overperformance_p90",
 ]
 
 ASSISTS_FEATURES = [
@@ -707,6 +788,7 @@ ASSISTS_FEATURES = [
     "opp_form", "relative_fatigue",
     "xa_x_own_attack", "involvement_per90",
     "is_set_piece_taker",
+    "own_attack_momentum", "opp_defence_momentum", "overperformance_p90",
 ]
 
 CS_FEATURES = [
@@ -715,16 +797,19 @@ CS_FEATURES = [
     "opp_form", "relative_fatigue",
     "cs_x_opp_weakness",
     "defence_home", "opp_attack_form",
+    "own_defence_momentum", "opp_attack_momentum",
 ]
 
 GC_FEATURES = [
     "gc_per90", "own_defence", "opp_attack", "is_home", "element_type",
     "opp_form", "relative_fatigue",
+    "own_defence_momentum", "opp_attack_momentum",
 ]
 
 SAVES_FEATURES = [
     "saves_per90", "opp_attack", "is_home",
     "opp_form", "relative_fatigue",
+    "opp_attack_momentum",
 ]
 
 BONUS_FEATURES = [
@@ -732,6 +817,7 @@ BONUS_FEATURES = [
     "cs_rate", "element_type", "is_home",
     "bonus_x_bps", "involvement_per90",
     "is_pen_taker", "is_set_piece_taker",
+    "overperformance_p90", "riser_score",
 ]
 
 
@@ -745,6 +831,8 @@ HAUL_FEATURES = [
     "cs_x_opp_weakness",
     "pts_per_app",
     "is_pen_taker", "is_set_piece_taker",
+    "own_attack_momentum", "opp_defence_momentum",
+    "overperformance_p90", "riser_score",
 ]
 
 HAUL_THRESHOLD = 0.18
@@ -874,7 +962,7 @@ def walk_forward_xp(rows: list[dict]) -> list[dict]:
         m_q.fit(X, y)
         models["assists_q75"] = m_q
 
-        # Clean sheet probability (calibrated classifier)
+        # Clean sheet probability (calibrated classifier) — no hauler weights
         X = _extract_X(train, CS_FEATURES)
         y = np.array([r["actual_cs"] for r in train])
         base_cs = GradientBoostingClassifier(n_estimators=120, max_depth=3, learning_rate=0.08, random_state=42)
@@ -882,14 +970,14 @@ def walk_forward_xp(rows: list[dict]) -> list[dict]:
         m.fit(X, y)
         models["cs"] = m
 
-        # Goals conceded
+        # Goals conceded — no hauler weights
         X = _extract_X(train, GC_FEATURES)
         y = np.array([r["actual_gc"] for r in train])
         m = Ridge(alpha=1.0)
         m.fit(X, y)
         models["gc"] = m
 
-        # Saves (GK only, but train on all — model learns position)
+        # Saves (GK only) — no hauler weights
         gk_train = [r for r in train if r["element_type"] == 1]
         if gk_train:
             X = _extract_X(gk_train, SAVES_FEATURES)

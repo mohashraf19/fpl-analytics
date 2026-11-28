@@ -1,4 +1,5 @@
 import asyncio
+import time
 from datetime import datetime
 
 import httpx
@@ -7,6 +8,9 @@ from sqlalchemy.orm import Session
 from app.models import Team, Event, Player, Fixture, PlayerFixture
 
 FPL_BASE = "https://fantasy.premierleague.com/api"
+
+_eo_cache: dict = {}
+_eo_cache_time: dict[str, float] = {}
 
 
 async def get_bootstrap():
@@ -199,6 +203,42 @@ async def get_manager_info(manager_id: int):
         r = await client.get(f"{FPL_BASE}/entry/{manager_id}/")
         r.raise_for_status()
         return r.json()
+
+
+async def get_livefpl_eo(event: int) -> dict:
+    """Fetch effective ownership from LiveFPL for a given GW.
+    Returns {player_id: eo_percentage}. Cached for 5 minutes."""
+    global _eo_cache, _eo_cache_time
+
+    cache_key = f"eo_{event}"
+    if cache_key in _eo_cache and time.time() - _eo_cache_time.get(cache_key, 0) < 300:
+        return _eo_cache[cache_key]
+
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            r = await client.get(f"https://www.livefpl.net/api/eo/{event}")
+            r.raise_for_status()
+            data = r.json()
+
+        eo_map: dict[int, float] = {}
+        if isinstance(data, list):
+            for item in data:
+                pid = item.get("id") or item.get("element")
+                eo = item.get("eo") or item.get("effective_ownership")
+                if pid and eo is not None:
+                    eo_map[int(pid)] = float(eo)
+        elif isinstance(data, dict):
+            for k, v in data.items():
+                try:
+                    eo_map[int(k)] = float(v) if isinstance(v, (int, float)) else float(v.get("eo", 0))
+                except (ValueError, AttributeError):
+                    pass
+
+        _eo_cache[cache_key] = eo_map
+        _eo_cache_time[cache_key] = time.time()
+        return eo_map
+    except Exception:
+        return _eo_cache.get(cache_key, {})
 
 
 async def sync_all(db: Session):

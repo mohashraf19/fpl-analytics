@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.db import get_db
 from app.models import Player, Team, Fixture, PlayerFixture, Event
-from app.services.fpl_client import get_manager_picks, get_manager_info, get_live_gw_data
+from app.services.fpl_client import get_manager_picks, get_manager_info, get_live_gw_data, get_livefpl_eo
 from analysis.component_models import (
     build_feature_rows, build_next_gw_features, _blend_xp,
     train_live_models, predict_xp_with_models,
@@ -26,6 +26,17 @@ router = APIRouter(prefix="/api/analytics")
 
 POS_NAMES = {1: "GK", 2: "DEF", 3: "MID", 4: "FWD"}
 HIT_COST = 4
+
+TEAM_COLORS = {
+    "ARS": "#EF0107", "AVL": "#670E36", "BOU": "#DA291C", "BRE": "#e30613",
+    "BHA": "#0057B8", "CHE": "#034694", "CRY": "#1B458F", "EVE": "#003399",
+    "FUL": "#000000", "IPS": "#0044AA", "LEE": "#FFCD00", "LEI": "#003090",
+    "LIV": "#C8102E", "MCI": "#6CABDD", "MUN": "#DA291C", "NEW": "#241F20",
+    "NFO": "#E53233", "SOU": "#D71920", "TOT": "#132257", "WHU": "#7A263A",
+    "WOL": "#FDB913", "BUR": "#6C1D45", "LUT": "#F78F1E", "SHU": "#EE2737",
+    "COV": "#00A3E0", "SUN": "#EB172B", "HUL": "#F5A623", "MID": "#E11B22",
+    "NOR": "#00A650",
+}
 
 _cached_models: dict | None = None
 _cached_models_gw: int | None = None
@@ -184,6 +195,93 @@ def _filter_signals(
         filtered.append(row)
 
     return filtered
+
+
+def _compute_player_signals(db: Session, player_xps: dict) -> dict[int, dict]:
+    """Single priority signal per player for badge display.
+    Returns {player_id: {"signal": str, "detail": str}}."""
+    players = {p.id: p for p in db.query(Player).all()}
+
+    xp_vals = [v for v in player_xps.values() if v > 0]
+    xp_median = sorted(xp_vals)[len(xp_vals) // 2] if xp_vals else 2.0
+
+    luck_data = compute_form_vs_luck(db)
+    luck_map: dict[int, dict] = {}
+    for row in luck_data:
+        pid = row["player_id"]
+        xp = player_xps.get(pid, 0)
+        over = row["overperformance_p90"]
+        if over < -0.3 and xp >= xp_median:
+            luck_map[pid] = {"signal": "unlucky_buy", "detail": f"xG underperforming by {abs(over):.2f}/90"}
+        elif over > 0.3 and xp < xp_median:
+            luck_map[pid] = {"signal": "lucky_sell", "detail": f"xG overperforming by {over:.2f}/90"}
+        elif over < -0.3:
+            luck_map[pid] = {"signal": "unlucky", "detail": f"xG underperforming by {abs(over):.2f}/90"}
+        elif over > 0.3:
+            luck_map[pid] = {"signal": "lucky", "detail": f"xG overperforming by {over:.2f}/90"}
+
+    riser_data = compute_risers(db)
+    riser_map: dict[int, dict] = {}
+    for row in riser_data:
+        if row["signal"] == "rising":
+            riser_map[row["player_id"]] = {"signal": "rising", "detail": f"mins +{row['minutes_delta']:.0f}, starts +{row['start_rate_delta']:.0%}"}
+        elif row["signal"] == "falling":
+            riser_map[row["player_id"]] = {"signal": "falling", "detail": f"mins {row['minutes_delta']:.0f}, starts {row['start_rate_delta']:.0%}"}
+
+    signals: dict[int, dict] = {}
+    for pid, p in players.items():
+        if p.status == "s":
+            signals[pid] = {"signal": "suspended", "detail": p.news or "Suspended"}
+            continue
+        if p.status == "d":
+            signals[pid] = {"signal": "doubtful", "detail": p.news or "Doubtful"}
+            continue
+        if p.status == "i":
+            chance = p.chance_of_playing_next_round
+            if chance is not None and chance < 75:
+                signals[pid] = {"signal": "injured", "detail": p.news or f"{chance}% chance"}
+                continue
+
+        if pid in luck_map and luck_map[pid]["signal"] in ("lucky_sell", "unlucky_buy"):
+            signals[pid] = luck_map[pid]
+            continue
+        if pid in riser_map:
+            signals[pid] = riser_map[pid]
+            continue
+        if pid in luck_map:
+            signals[pid] = luck_map[pid]
+            continue
+
+        own = float(p.selected_by_percent or 0)
+        xp = player_xps.get(pid, 0)
+        if own < 10 and xp > xp_median:
+            signals[pid] = {"signal": "differential", "detail": f"{own:.0f}% owned, {xp:.1f} xP"}
+
+    return signals
+
+
+def _build_fixture_map(db: Session, event: int, teams_map: dict) -> dict[int, dict]:
+    """Build {team_id: {opponent, is_home}} for a given GW."""
+    fixtures = db.query(Fixture).filter(Fixture.event == event).all()
+    fixture_status: dict[int, dict] = {}
+    for f in fixtures:
+        fixture_status[f.team_h] = {
+            "opponent": teams_map.get(f.team_a, "?"),
+            "is_home": True,
+        }
+        fixture_status[f.team_a] = {
+            "opponent": teams_map.get(f.team_h, "?"),
+            "is_home": False,
+        }
+    return fixture_status
+
+
+@router.get("/player-signals")
+def get_player_signals(db: Session = Depends(get_db)):
+    """Single priority signal per player for badge display."""
+    _, player_xps, _ = _compute_all_xp(db)
+    signals = _compute_player_signals(db, player_xps)
+    return {"signals": signals}
 
 
 @router.get("/form-vs-luck")
@@ -356,6 +454,23 @@ def get_captaincy_picks(
     return results[:top_n]
 
 
+@router.get("/manager-info/{manager_id}")
+async def get_manager_profile(manager_id: int):
+    """Lightweight manager profile from FPL API."""
+    try:
+        info = await get_manager_info(manager_id)
+        return {
+            "manager_name": f"{info.get('player_first_name', '')} {info.get('player_last_name', '')}".strip(),
+            "team_name": info.get("name", ""),
+            "overall_rank": info.get("summary_overall_rank"),
+            "overall_points": info.get("summary_overall_points"),
+            "started_event": info.get("started_event"),
+            "favourite_team": info.get("favourite_team"),
+        }
+    except Exception as e:
+        return {"error": str(e)}
+
+
 @router.get("/my-team/{manager_id}")
 async def get_my_team(manager_id: int, db: Session = Depends(get_db)):
     """Fetch a manager's current team from FPL API, enrich with our xP data."""
@@ -380,6 +495,9 @@ async def get_my_team(manager_id: int, db: Session = Depends(get_db)):
     teams_map = {t.id: t.short_name for t in db.query(Team).all()}
 
     _, player_xps, _ = _compute_all_xp(db)
+    signals = _compute_player_signals(db, player_xps)
+    next_gw = current_gw + 1
+    fixture_map = _build_fixture_map(db, next_gw, teams_map)
 
     squad = []
     for pick in picks:
@@ -389,12 +507,15 @@ async def get_my_team(manager_id: int, db: Session = Depends(get_db)):
             continue
         own = float(p.selected_by_percent or 0)
         xp_val = round(player_xps.get(pid, 0), 2)
+        team_short = teams_map.get(p.team, "?")
+        fix = fixture_map.get(p.team, {})
         squad.append({
             "player_id": pid,
             "web_name": p.web_name,
             "position": POS_NAMES.get(p.element_type, "?"),
             "element_type": p.element_type,
-            "team": teams_map.get(p.team, "?"),
+            "team": team_short,
+            "team_color": TEAM_COLORS.get(team_short, "#666666"),
             "cost": p.now_cost,
             "xp": xp_val,
             "ownership": round(own, 1),
@@ -404,6 +525,10 @@ async def get_my_team(manager_id: int, db: Session = Depends(get_db)):
             "is_vice_captain": pick["is_vice_captain"],
             "multiplier": pick["multiplier"],
             "starting": pick["position"] <= 11,
+            "opponent": fix.get("opponent", ""),
+            "is_home": fix.get("is_home", False),
+            "signal": (signals.get(pid) or {}).get("signal"),
+            "signal_detail": (signals.get(pid) or {}).get("detail"),
         })
 
     squad.sort(key=lambda s: (not s["starting"], s["element_type"], -s["xp"]))
@@ -462,6 +587,12 @@ async def get_live_team(manager_id: int, db: Session = Depends(get_db)):
     teams_map = {t.id: t.short_name for t in db.query(Team).all()}
 
     _, player_xps, _ = _compute_all_xp(db)
+    signals = _compute_player_signals(db, player_xps)
+
+    try:
+        eo_data = await get_livefpl_eo(current_gw)
+    except Exception:
+        eo_data = {}
 
     gw_fixtures = (
         db.query(Fixture)
@@ -508,16 +639,19 @@ async def get_live_team(manager_id: int, db: Session = Depends(get_db)):
         effective_pts = live_pts * multiplier
         own = float(p.selected_by_percent or 0)
         xp_val = round(player_xps.get(pid, 0), 2)
+        team_short = teams_map.get(p.team, "?")
 
         squad.append({
             "player_id": pid,
             "web_name": p.web_name,
             "position": POS_NAMES.get(p.element_type, "?"),
             "element_type": p.element_type,
-            "team": teams_map.get(p.team, "?"),
+            "team": team_short,
+            "team_color": TEAM_COLORS.get(team_short, "#666666"),
             "cost": p.now_cost,
             "xp": xp_val,
             "ownership": round(own, 1),
+            "effective_ownership": round(eo_data.get(pid, own), 1),
             "differential_value": round(xp_val * (1 - own / 100), 2),
             "live_points": live_pts,
             "effective_points": effective_pts,
@@ -531,6 +665,8 @@ async def get_live_team(manager_id: int, db: Session = Depends(get_db)):
             "match_started": fix.get("started", False),
             "match_finished": fix.get("finished", False),
             "match_score": fix.get("score"),
+            "signal": (signals.get(pid) or {}).get("signal"),
+            "signal_detail": (signals.get(pid) or {}).get("detail"),
             "live_stats": {
                 "minutes": live_mins,
                 "goals": live_goals,
@@ -619,6 +755,10 @@ async def get_pick_team(
     if not player_xps:
         return {"error": "No xP data available"}
 
+    signals = _compute_player_signals(db, player_xps)
+    next_gw = current_gw + 1
+    fixture_map = _build_fixture_map(db, next_gw, teams_map)
+
     squad = []
     for pick in picks:
         pid = pick["element"]
@@ -627,12 +767,15 @@ async def get_pick_team(
             continue
         own = float(p.selected_by_percent or 0)
         xp_val = round(player_xps.get(pid, 0), 2)
+        team_short = teams_map.get(p.team, "?")
+        fix = fixture_map.get(p.team, {})
         squad.append({
             "player_id": pid,
             "web_name": p.web_name,
             "position": POS_NAMES.get(p.element_type, "?"),
             "element_type": p.element_type,
-            "team": teams_map.get(p.team, "?"),
+            "team": team_short,
+            "team_color": TEAM_COLORS.get(team_short, "#666666"),
             "cost": p.now_cost,
             "xp": xp_val,
             "ownership": round(own, 1),
@@ -641,6 +784,10 @@ async def get_pick_team(
             "is_captain": pick["is_captain"],
             "is_vice_captain": pick["is_vice_captain"],
             "current_starting": pick["position"] <= 11,
+            "opponent": fix.get("opponent", ""),
+            "is_home": fix.get("is_home", False),
+            "signal": (signals.get(pid) or {}).get("signal"),
+            "signal_detail": (signals.get(pid) or {}).get("detail"),
         })
 
     # Optimal XI: pick best 11 by xP respecting formation constraints (1 GK, 3-5 DEF, 2-5 MID, 1-3 FWD)
@@ -855,7 +1002,7 @@ async def get_transfer_suggestions(
 
     return {
         "manager_id": manager_id,
-        "gameweek": current_gw,
+        "gameweek": current_gw + 1,
         "bank": bank,
         "free_transfers": free_transfers,
         "suggestions": suggestions,
