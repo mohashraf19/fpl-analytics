@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useRef, useCallback, useLayoutEffect } from 'react'
 import { ScatterChart, Scatter, XAxis, YAxis, CartesianGrid, Tooltip as RTooltip, ResponsiveContainer, BarChart, Bar, Cell, LineChart, Line } from 'recharts'
-import { LayoutDashboard, Target, Crown, Users, Activity, TrendingUp, Zap, Radio, Grid3x3, User, ArrowLeftRight, Calendar, CalendarDays, BarChart3, ChevronLeft, ChevronRight, Menu, Sun, Moon, UserCircle, LogOut, Trophy } from 'lucide-react'
+import { LayoutDashboard, Target, Crown, Users, Activity, TrendingUp, Zap, Radio, Grid3x3, User, ArrowLeftRight, Calendar, CalendarDays, BarChart3, ChevronLeft, ChevronRight, Menu, Sun, Moon, UserCircle, LogOut, Trophy, Gem, ClipboardList, Bolt, Shuffle, Link2, ChevronDown, ChevronUp, Crosshair, DollarSign, Shield, AlertTriangle, BarChart2, Percent } from 'lucide-react'
 import './App.css'
 
 const API = 'http://localhost:8081/api'
@@ -18,6 +18,7 @@ const NAV_ICONS = {
   dashboard: LayoutDashboard, xp: Target, captaincy: Crown, squad: Users, form: Activity, risers: TrendingUp,
   momentum: Zap, live: Radio, pickteam: Grid3x3, myteam: User, transfers: ArrowLeftRight,
   planner: Calendar, allfix: CalendarDays, fixtures: BarChart3,
+  accuracy: BarChart2, probabilities: Percent, ticker: CalendarDays, pricewatch: DollarSign, setpieces: Crosshair, risk: AlertTriangle,
 }
 
 function formatCost(tenths) {
@@ -508,6 +509,13 @@ function App() {
   const [myTeamData, setMyTeamData] = useState(null)
   const [transfersData, setTransfersData] = useState(null)
   const [plannerData, setPlannerData] = useState(null)
+  const [chipData, setChipData] = useState(null)
+  const [accuracyData, setAccuracyData] = useState(null)
+  const [priceWatchData, setPriceWatchData] = useState(null)
+  const [fixtureTickerData, setFixtureTickerData] = useState(null)
+  const [setPieceData, setSetPieceData] = useState(null)
+  const [playerRiskData, setPlayerRiskData] = useState(null)
+  const [fixtureProbData, setFixtureProbData] = useState(null)
   const [pickTeamData, setPickTeamData] = useState(null)
   const [captaincyData, setCaptaincyData] = useState([])
   const [liveData, setLiveData] = useState(null)
@@ -523,7 +531,7 @@ function App() {
   const [currentGw, setCurrentGw] = useState(null)
   const [managerProfile, setManagerProfile] = useState(null)
   const [showAccountMenu, setShowAccountMenu] = useState(false)
-  const [accountIdInput, setAccountIdInput] = useState('')
+  const [accountIdInput, setAccountIdInput] = useState(() => localStorage.getItem('fpl_manager_id') || '')
   const accountRef = useRef(null)
 
   useEffect(() => {
@@ -545,7 +553,15 @@ function App() {
         .then(r => r.json())
         .then(data => { if (!data.error) setManagerProfile(data) })
         .catch(() => {})
+    } else {
+      setManagerProfile(null)
     }
+    setMyTeamData(null)
+    setTransfersData(null)
+    setPickTeamData(null)
+    setLiveData(null)
+    setPlannerData(null)
+    setChipData(null)
   }, [managerId])
 
   useEffect(() => {
@@ -684,6 +700,19 @@ function App() {
     if (!silent) setLoading(false)
   }
 
+  const fetchChipStrategy = async () => {
+    if (!managerId) return
+    setLoading(true)
+    try {
+      const r = await fetch(`${API}/analytics/chip-strategy/${managerId}`)
+      const data = await r.json()
+      setChipData(data)
+    } catch (e) {
+      console.error(e)
+    }
+    setLoading(false)
+  }
+
   useEffect(() => {
     if (!livePolling || tab !== 'live') return
     const id = setInterval(() => fetchLiveTeam(true), 60000)
@@ -722,11 +751,22 @@ function App() {
     }
     if (tab === 'allfix' && allFixtures.length === 0) fetchData('fixtures', setAllFixtures)
     if (tab === 'captaincy' && captaincyData.length === 0) fetchData('captaincy', setCaptaincyData)
-    if (tab === 'myteam' && !myTeamData && managerId) fetchMyTeam()
-    if (tab === 'pickteam' && !pickTeamData && managerId) fetchPickTeam()
-    if (tab === 'live' && !liveData && managerId) fetchLiveTeam()
-    if (tab === 'transfers' && !transfersData && managerId) fetchTransfers()
-  }, [tab, minOwnership, minStartRate, minAppearances])
+    if (tab === 'myteam' && managerId) fetchMyTeam()
+    if (tab === 'pickteam' && managerId) fetchPickTeam()
+    if (tab === 'live' && managerId) fetchLiveTeam()
+    if (tab === 'transfers' && managerId) fetchTransfers()
+    if (tab === 'planner' && managerId) fetchPlanner()
+    if (tab === 'chips' && !chipData && managerId) fetchChipStrategy()
+    if (tab === 'accuracy' && !accuracyData) fetchData('accuracy', setAccuracyData)
+    if (tab === 'pricewatch' && !priceWatchData) fetchData('price-watch', setPriceWatchData)
+    if (tab === 'ticker' && !fixtureTickerData) fetchData('fixture-ticker', setFixtureTickerData)
+    if (tab === 'setpieces' && !setPieceData) fetchData('set-pieces', setSetPieceData)
+    if (tab === 'probabilities' && !fixtureProbData) fetchData('fixture-probabilities?horizon=3', setFixtureProbData)
+    if (tab === 'risk' && managerId && !playerRiskData) {
+      setLoading(true)
+      fetch(`${API}/analytics/player-risk/${managerId}`).then(r => r.json()).then(setPlayerRiskData).catch(console.error).finally(() => setLoading(false))
+    }
+  }, [tab, managerId, freeTransfers, plannerHorizon, minOwnership, minStartRate, minAppearances])
 
   const sections = [
     {
@@ -736,6 +776,8 @@ function App() {
         { id: 'xp', label: 'Expected Points' },
         { id: 'captaincy', label: 'Captaincy' },
         { id: 'squad', label: 'Optimal Squad' },
+        { id: 'accuracy', label: 'Model Accuracy' },
+        { id: 'probabilities', label: 'Probabilities' },
       ],
     },
     {
@@ -744,6 +786,9 @@ function App() {
         { id: 'form', label: 'Form vs Luck' },
         { id: 'risers', label: 'Risers' },
         { id: 'momentum', label: 'Team Momentum' },
+        { id: 'ticker', label: 'Fixture Ticker' },
+        { id: 'pricewatch', label: 'Price Watch' },
+        { id: 'setpieces', label: 'Set Pieces' },
       ],
     },
     {
@@ -754,6 +799,8 @@ function App() {
         { id: 'myteam', label: 'My Team' },
         { id: 'transfers', label: 'Transfers' },
         { id: 'planner', label: 'Transfer Planner' },
+        { id: 'chips', label: 'Chip Strategy' },
+        { id: 'risk', label: 'Squad Risk' },
       ],
     },
     {
@@ -967,7 +1014,6 @@ function App() {
             <LiveGWView
               data={liveData}
               managerId={managerId}
-              setManagerId={setManagerId}
               polling={livePolling}
               setPolling={setLivePolling}
               onFetch={fetchLiveTeam}
@@ -977,7 +1023,6 @@ function App() {
             <PickTeamView
               data={pickTeamData}
               managerId={managerId}
-              setManagerId={setManagerId}
               freeTransfers={freeTransfers}
               setFreeTransfers={setFreeTransfers}
               onFetch={fetchPickTeam}
@@ -987,7 +1032,6 @@ function App() {
             <MyTeamView
               data={myTeamData}
               managerId={managerId}
-              setManagerId={setManagerId}
               onFetch={fetchMyTeam}
             />
           )}
@@ -995,7 +1039,6 @@ function App() {
             <TransfersView
               data={transfersData}
               managerId={managerId}
-              setManagerId={setManagerId}
               freeTransfers={freeTransfers}
               setFreeTransfers={setFreeTransfers}
               onFetch={fetchTransfers}
@@ -1005,7 +1048,6 @@ function App() {
             <PlannerView
               data={plannerData}
               managerId={managerId}
-              setManagerId={setManagerId}
               freeTransfers={freeTransfers}
               setFreeTransfers={setFreeTransfers}
               horizon={plannerHorizon}
@@ -1013,6 +1055,18 @@ function App() {
               onFetch={fetchPlanner}
             />
           )}
+          {tab === 'chips' && (
+            <ChipStrategyView data={chipData} managerId={managerId} onFetch={fetchChipStrategy} />
+          )}
+          {tab === 'accuracy' && accuracyData && <AccuracyView data={accuracyData} />}
+          {tab === 'probabilities' && fixtureProbData && <ProbabilitiesView data={fixtureProbData} />}
+          {tab === 'ticker' && fixtureTickerData && <FixtureTickerView data={fixtureTickerData} />}
+          {tab === 'pricewatch' && priceWatchData && <PriceWatchView data={priceWatchData} />}
+          {tab === 'setpieces' && setPieceData && <SetPieceView data={setPieceData} />}
+          {tab === 'risk' && <PlayerRiskView data={playerRiskData} managerId={managerId} onFetch={() => {
+            setLoading(true)
+            fetch(`${API}/analytics/player-risk/${managerId}`).then(r => r.json()).then(setPlayerRiskData).catch(console.error).finally(() => setLoading(false))
+          }} />}
         </main>
       </div>
       </div>
@@ -1309,6 +1363,12 @@ function PitchView({ squad, showCaptain = false, signalFilter = 'auto' }) {
             <span className={`pitch-diff ${p.differential_value >= 3 ? 'diff-high' : p.differential_value >= 1.5 ? 'diff-mid' : ''}`}>D:{p.differential_value.toFixed(1)}</span>
           </div>
         )}
+        <div className="pitch-enrichment">
+          {p.risk_score > 0 && <span className={`enr-badge enr-risk ${p.risk_score >= 30 ? 'enr-high' : 'enr-med'}`} title={p.risk_flags?.join(', ')}>!</span>}
+          {p.price_direction === 'rising' && <span className="enr-badge enr-rise" title={`Price rising (${p.price_confidence})`}>&uarr;</span>}
+          {p.price_direction === 'falling' && <span className="enr-badge enr-fall" title={`Price falling (${p.price_confidence})`}>&darr;</span>}
+          {p.set_pieces?.length > 0 && <span className="enr-badge enr-sp" title={p.set_pieces.join(', ')}>SP</span>}
+        </div>
       </div>
     )
   }
@@ -1829,8 +1889,9 @@ function SquadView({ data }) {
   )
 }
 
-function LiveGWView({ data, managerId, setManagerId, polling, setPolling, onFetch }) {
+function LiveGWView({ data, managerId, polling, setPolling, onFetch }) {
   const [signalFilter, setSignalFilter] = useState('auto')
+  if (!managerId) return <div className="view live-view"><p className="no-manager-msg">Link your FPL account in the top-right menu to view live gameweek.</p></div>
   const starters = data?.squad?.filter(s => s.starting) || []
   const bench = data?.squad?.filter(s => !s.starting) || []
 
@@ -1891,14 +1952,7 @@ function LiveGWView({ data, managerId, setManagerId, polling, setPolling, onFetc
   return (
     <div className="view live-view">
       <div className="manager-input">
-        <input
-          type="text"
-          placeholder="Enter FPL Manager ID"
-          value={managerId}
-          onChange={e => setManagerId(e.target.value)}
-          onKeyDown={e => e.key === 'Enter' && onFetch()}
-        />
-        <button onClick={() => { onFetch(); setPolling(true); }}>Go Live</button>
+        <button onClick={() => { onFetch(); setPolling(true); }}>Refresh</button>
         {data && !data.error && (
           <label className="live-toggle">
             <input type="checkbox" checked={polling} onChange={e => setPolling(e.target.checked)} />
@@ -2000,25 +2054,35 @@ function LiveGWView({ data, managerId, setManagerId, polling, setPolling, onFetc
 }
 
 
-function PickTeamView({ data, managerId, setManagerId, freeTransfers, setFreeTransfers, onFetch }) {
+function TransferEnrBadges({ t, side = 'in' }) {
+  const risk = side === 'in' ? t.in_risk_score : t.out_risk_score
+  const flags = side === 'out' ? t.out_risk_flags : null
+  const price = side === 'in' ? t.in_price_direction : null
+  const sp = side === 'in' ? t.in_set_pieces : null
+  const conf = side === 'in' ? t.in_price_confidence : null
+  return (
+    <span className="enr-inline">
+      {risk > 0 && <span className={`enr-badge enr-risk ${risk >= 30 ? 'enr-high' : 'enr-med'}`} title={flags?.join(', ') || `Risk: ${risk}`}>!</span>}
+      {price === 'rising' && <span className="enr-badge enr-rise" title={`Rising (${conf})`}>&uarr;</span>}
+      {price === 'falling' && <span className="enr-badge enr-fall" title={`Falling (${conf})`}>&darr;</span>}
+      {sp?.length > 0 && <span className="enr-badge enr-sp" title={sp.join(', ')}>SP</span>}
+    </span>
+  )
+}
+
+function PickTeamView({ data, managerId, freeTransfers, setFreeTransfers, onFetch }) {
   const [signalFilter, setSignalFilter] = useState('auto')
+  if (!managerId) return <div className="view myteam-view"><p className="no-manager-msg">Link your FPL account in the top-right menu to use Pick Team.</p></div>
   return (
     <div className="view myteam-view">
       <div className="manager-input">
-        <input
-          type="text"
-          placeholder="Enter FPL Manager ID"
-          value={managerId}
-          onChange={e => setManagerId(e.target.value)}
-          onKeyDown={e => e.key === 'Enter' && onFetch()}
-        />
         <label className="ft-input">
           <span>Free Transfers</span>
           <select value={freeTransfers} onChange={e => setFreeTransfers(Number(e.target.value))}>
             {[0,1,2,3,4,5].map(n => <option key={n} value={n}>{n}</option>)}
           </select>
         </label>
-        <button onClick={onFetch}>Load</button>
+        <button onClick={onFetch}>Refresh</button>
       </div>
 
       {data?.error && <div className="error-msg">{data.error}</div>}
@@ -2031,7 +2095,7 @@ function PickTeamView({ data, managerId, setManagerId, freeTransfers, setFreeTra
               <span className="stat-value stat-value-sm">{data.manager_name}</span>
             </div>
             <div className="stat-card">
-              <span className="stat-label">GW {data.gameweek}</span>
+              <span className="stat-label">GW {data.gameweek}{data.is_live ? ' (Next)' : ''}</span>
               <span className="stat-value">{data.starting_xp.toFixed(1)} xP</span>
             </div>
             <div className="stat-card">
@@ -2070,7 +2134,7 @@ function PickTeamView({ data, managerId, setManagerId, freeTransfers, setFreeTra
           <h3>Bench</h3>
           <table className="data-table">
             <thead>
-              <tr><th>#</th><th>Player</th><th>Pos</th><th>Team</th><th>xP</th></tr>
+              <tr><th>#</th><th>Player</th><th>Pos</th><th>Team</th><th>xP</th><th>Flags</th></tr>
             </thead>
             <tbody>
               {data.squad.filter(s => !s.recommended_starting).map((s, i) => (
@@ -2080,32 +2144,47 @@ function PickTeamView({ data, managerId, setManagerId, freeTransfers, setFreeTra
                   <td><span className={`pos pos-${s.position}`}>{s.position}</span></td>
                   <td>{s.team}</td>
                   <td>{s.xp.toFixed(2)}</td>
+                  <td className="enr-cell">
+                    {s.risk_score > 0 && <span className={`enr-badge enr-risk ${s.risk_score >= 30 ? 'enr-high' : 'enr-med'}`} title={s.risk_flags?.join(', ')}>!</span>}
+                    {s.price_direction === 'rising' && <span className="enr-badge enr-rise">&uarr;</span>}
+                    {s.price_direction === 'falling' && <span className="enr-badge enr-fall">&darr;</span>}
+                    {s.set_pieces?.length > 0 && <span className="enr-badge enr-sp">SP</span>}
+                  </td>
                 </tr>
               ))}
             </tbody>
           </table>
 
-          {data.transfers.length > 0 && (
+          {data.transfers?.length > 0 && (
             <>
-              <h3>Top Transfer Suggestions {data.free_transfers > 0 ? `(${data.free_transfers} FT)` : '(-4 hit)'}</h3>
-              <table className="data-table">
-                <thead>
-                  <tr><th>Out</th><th>Out xP</th><th>In</th><th>Team</th><th>In xP</th><th>Uplift</th><th>Net</th></tr>
-                </thead>
-                <tbody>
-                  {data.transfers.map((t, i) => (
-                    <tr key={i} className={t.net_uplift > 0 ? 'positive' : ''}>
-                      <td>{t.out_name}</td>
-                      <td>{t.out_xp.toFixed(2)}</td>
-                      <td className="name">{t.in_name}</td>
-                      <td>{t.in_team}</td>
-                      <td>{t.in_xp.toFixed(2)}</td>
-                      <td className="positive">+{t.xp_uplift.toFixed(2)}</td>
-                      <td className={t.net_uplift > 0 ? 'positive' : 'negative'}>{t.net_uplift > 0 ? '+' : ''}{t.net_uplift.toFixed(2)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+              <h3>Recommended Transfers ({data.free_transfers} FT{data.free_transfers !== 1 ? 's' : ''})</h3>
+              <div className="transfer-package">
+                {data.transfers.map((t, i) => (
+                  <div key={i} className="transfer-swap">
+                    <div className="transfer-out">
+                      <span className="transfer-direction">OUT</span>
+                      <span className="transfer-player-name">{t.out_name} <TransferEnrBadges t={t} side="out" /></span>
+                      <span className="transfer-player-meta">{t.out_team} · {t.out_xp} xP</span>
+                    </div>
+                    <ArrowLeftRight size={14} strokeWidth={1.5} className="transfer-arrow" />
+                    <div className="transfer-in">
+                      <span className="transfer-direction">IN</span>
+                      <span className="transfer-player-name">{t.in_name} <TransferEnrBadges t={t} side="in" /></span>
+                      <span className="transfer-player-meta">{t.in_team} · {t.in_xp} xP · {formatCost(t.in_cost)}</span>
+                    </div>
+                    <div className="transfer-uplift-col">
+                      <span className={`transfer-net ${t.net_uplift > 0 ? 'positive' : 'negative'}`}>
+                        {t.net_uplift > 0 ? '+' : ''}{t.net_uplift.toFixed(1)} xP
+                      </span>
+                      {t.is_free ? <span className="transfer-free-badge">Free</span> : <span className="transfer-hit-badge">-4 hit</span>}
+                    </div>
+                  </div>
+                ))}
+                <div className="transfer-package-total">
+                  <span>Total: {data.total_uplift > 0 ? '+' : ''}{data.total_uplift?.toFixed(1)} xP</span>
+                  {data.total_hit > 0 && <span className="transfer-hit-badge">-{data.total_hit} hits</span>}
+                </div>
+              </div>
             </>
           )}
         </>
@@ -2115,20 +2194,11 @@ function PickTeamView({ data, managerId, setManagerId, freeTransfers, setFreeTra
 }
 
 
-function MyTeamView({ data, managerId, setManagerId, onFetch }) {
+function MyTeamView({ data, managerId, onFetch }) {
   const [signalFilter, setSignalFilter] = useState('auto')
+  if (!managerId) return <div className="view myteam-view"><p className="no-manager-msg">Link your FPL account in the top-right menu to view your team.</p></div>
   return (
     <div className="view myteam-view">
-      <div className="manager-input">
-        <input
-          type="text"
-          placeholder="Enter FPL Manager ID"
-          value={managerId}
-          onChange={e => setManagerId(e.target.value)}
-          onKeyDown={e => e.key === 'Enter' && onFetch()}
-        />
-        <button onClick={onFetch}>Load Team</button>
-      </div>
 
       {data?.error && <div className="error-msg">{data.error}</div>}
 
@@ -2257,26 +2327,16 @@ function CaptaincyView({ data }) {
 }
 
 
-function TransfersView({ data, managerId, setManagerId, freeTransfers, setFreeTransfers, onFetch }) {
+function TransfersView({ data, managerId, freeTransfers, setFreeTransfers, onFetch }) {
+  if (!managerId) return <div className="view transfers-view"><p className="no-manager-msg">Link your FPL account in the top-right menu to find transfers.</p></div>
   return (
     <div className="view transfers-view">
       <div className="manager-input">
-        <input
-          type="text"
-          placeholder="Enter FPL Manager ID"
-          value={managerId}
-          onChange={e => setManagerId(e.target.value)}
-          onKeyDown={e => e.key === 'Enter' && onFetch()}
-        />
         <label className="ft-input">
           <span>Free Transfers</span>
-          <input
-            type="number"
-            min="0"
-            max="5"
-            value={freeTransfers}
-            onChange={e => setFreeTransfers(parseInt(e.target.value) || 0)}
-          />
+          <select value={freeTransfers} onChange={e => setFreeTransfers(Number(e.target.value))}>
+            {[0,1,2,3,4,5].map(n => <option key={n} value={n}>{n}</option>)}
+          </select>
         </label>
         <button onClick={onFetch}>Find Transfers</button>
       </div>
@@ -2300,6 +2360,40 @@ function TransfersView({ data, managerId, setManagerId, freeTransfers, setFreeTr
             </div>
           </div>
 
+          {data.package?.length > 0 && (
+            <>
+              <h3>Recommended Moves ({data.free_transfers} FT{data.free_transfers !== 1 ? 's' : ''})</h3>
+              <div className="transfer-package">
+                {data.package.map((t, i) => (
+                  <div key={i} className="transfer-swap">
+                    <div className="transfer-out">
+                      <span className="transfer-direction">OUT</span>
+                      <span className="transfer-player-name">{t.out_name} <TransferEnrBadges t={t} side="out" /></span>
+                      <span className="transfer-player-meta">{t.out_team} · {t.out_xp} xP</span>
+                    </div>
+                    <ArrowLeftRight size={14} strokeWidth={1.5} className="transfer-arrow" />
+                    <div className="transfer-in">
+                      <span className="transfer-direction">IN</span>
+                      <span className="transfer-player-name">{t.in_name} <TransferEnrBadges t={t} side="in" /></span>
+                      <span className="transfer-player-meta">{t.in_team} · {t.in_xp} xP · {formatCost(t.in_cost)}</span>
+                    </div>
+                    <div className="transfer-uplift-col">
+                      <span className={`transfer-net ${t.net_uplift > 0 ? 'positive' : 'negative'}`}>
+                        {t.net_uplift > 0 ? '+' : ''}{t.net_uplift.toFixed(1)} xP
+                      </span>
+                      {t.is_free ? <span className="transfer-free-badge">Free</span> : <span className="transfer-hit-badge">-4 hit</span>}
+                    </div>
+                  </div>
+                ))}
+                <div className="transfer-package-total">
+                  <span>Total: {data.package_uplift > 0 ? '+' : ''}{data.package_uplift?.toFixed(1)} xP</span>
+                  {data.package_hit > 0 && <span className="transfer-hit-badge">-{data.package_hit} hits</span>}
+                </div>
+              </div>
+            </>
+          )}
+
+          <h3>All Options</h3>
           <table className="data-table transfers-table">
             <thead>
               <tr>
@@ -2313,6 +2407,7 @@ function TransfersView({ data, managerId, setManagerId, freeTransfers, setFreeTr
                 <th>Team</th>
                 <th>xP</th>
                 <th>Cost</th>
+                <th>Flags</th>
                 <th>xP Uplift</th>
                 <th>Hit</th>
                 <th>Net</th>
@@ -2331,6 +2426,7 @@ function TransfersView({ data, managerId, setManagerId, freeTransfers, setFreeTr
                   <td>{s.in_team}</td>
                   <td className="xp">{s.in_xp.toFixed(1)}</td>
                   <td>{formatCost(s.in_cost)}</td>
+                  <td className="enr-cell"><TransferEnrBadges t={s} side="in" /></td>
                   <td className={s.xp_uplift > 0 ? 'positive' : 'negative'}>
                     {s.xp_uplift > 0 ? '+' : ''}{s.xp_uplift.toFixed(1)}
                   </td>
@@ -2348,34 +2444,64 @@ function TransfersView({ data, managerId, setManagerId, freeTransfers, setFreeTr
   )
 }
 
-function PlannerView({ data, managerId, setManagerId, freeTransfers, setFreeTransfers, horizon, setHorizon, onFetch }) {
+function PlannerView({ data, managerId, freeTransfers, setFreeTransfers, horizon, setHorizon, onFetch }) {
+  if (!managerId) return <div className="view transfers-view"><p className="no-manager-msg">Link your FPL account in the top-right menu to plan transfers.</p></div>
   return (
     <div className="view transfers-view">
       <div className="manager-input">
-        <input
-          type="text"
-          placeholder="Enter FPL Manager ID"
-          value={managerId}
-          onChange={e => setManagerId(e.target.value)}
-          onKeyDown={e => e.key === 'Enter' && onFetch()}
-        />
         <label className="ft-input">
           <span>Free Transfers</span>
-          <input type="number" value={freeTransfers} min={0} max={5}
-            onChange={e => setFreeTransfers(parseInt(e.target.value) || 0)} />
+          <select value={freeTransfers} onChange={e => setFreeTransfers(Number(e.target.value))}>
+            {[0,1,2,3,4,5].map(n => <option key={n} value={n}>{n}</option>)}
+          </select>
         </label>
         <label className="ft-input">
           <span>Horizon (GWs)</span>
-          <input type="number" value={horizon} min={1} max={10}
-            onChange={e => setHorizon(parseInt(e.target.value) || 5)} />
+          <select value={horizon} onChange={e => setHorizon(Number(e.target.value))}>
+            {[1,2,3,4,5,6,7,8,9,10].map(n => <option key={n} value={n}>{n}</option>)}
+          </select>
         </label>
-        <button onClick={onFetch} disabled={!managerId}>Plan Transfers</button>
+        <button onClick={onFetch}>Plan Transfers</button>
       </div>
 
       {data?.error && <div className="error-msg">{data.error}</div>}
 
       {data?.suggestions && (
         <>
+          {data.package?.length > 0 && (
+            <>
+              <h3>Recommended Moves ({data.free_transfers} FT{data.free_transfers !== 1 ? 's' : ''}, {data.horizon} GW horizon)</h3>
+              <div className="transfer-package">
+                {data.package.map((t, i) => (
+                  <div key={i} className="transfer-swap">
+                    <div className="transfer-out">
+                      <span className="transfer-direction">OUT</span>
+                      <span className="transfer-player-name">{t.out_name}</span>
+                      <span className="transfer-player-meta">{t.out_team} · {t.out_xp} xP/{data.horizon}GW</span>
+                    </div>
+                    <ArrowLeftRight size={14} strokeWidth={1.5} className="transfer-arrow" />
+                    <div className="transfer-in">
+                      <span className="transfer-direction">IN</span>
+                      <span className="transfer-player-name">{t.in_name}</span>
+                      <span className="transfer-player-meta">{t.in_team} · {t.in_xp} xP/{data.horizon}GW · {formatCost(t.in_cost)}</span>
+                    </div>
+                    <div className="transfer-uplift-col">
+                      <span className={`transfer-net ${t.net_uplift > 0 ? 'positive' : 'negative'}`}>
+                        {t.net_uplift > 0 ? '+' : ''}{t.net_uplift.toFixed(1)} xP
+                      </span>
+                      {t.is_free ? <span className="transfer-free-badge">Free</span> : <span className="transfer-hit-badge">-4 hit</span>}
+                    </div>
+                  </div>
+                ))}
+                <div className="transfer-package-total">
+                  <span>Total: {data.package_uplift > 0 ? '+' : ''}{data.package_uplift?.toFixed(1)} xP over {data.horizon} GWs</span>
+                  {data.package_hit > 0 && <span className="transfer-hit-badge">-{data.package_hit} hits</span>}
+                </div>
+              </div>
+            </>
+          )}
+
+          <h3>All Options</h3>
           <p style={{ color: 'var(--text-muted)', fontSize: 13, marginBottom: 8 }}>
             Cumulative xP uplift over next {data.horizon} GWs. Considers future opponents, not just next week.
           </p>
@@ -2428,5 +2554,635 @@ function PlannerView({ data, managerId, setManagerId, freeTransfers, setFreeTran
   )
 }
 
+
+const CHIP_ICON_MAP = {
+  triple_captain: Crown,
+  bench_boost: ClipboardList,
+  free_hit: Bolt,
+  wildcard_1: Shuffle,
+  wildcard_2: Shuffle,
+}
+
+function MiniPitch({ xi, bench, captain, showBench = false }) {
+  if (!xi || xi.length === 0) return null
+  const byPos = { GK: [], DEF: [], MID: [], FWD: [] }
+  xi.forEach(p => { if (byPos[p.pos]) byPos[p.pos].push(p) })
+
+  const PlayerPill = ({ p, isBench }) => (
+    <div className={`mp-player ${p.is_captain ? 'mp-captain' : ''} ${isBench ? 'mp-bench' : ''}`}>
+      <span className="mp-name">
+        {p.name}
+        {p.is_captain && <span className="mp-c">C</span>}
+        {p.is_vice && <span className="mp-v">V</span>}
+      </span>
+      <span className="mp-xp">{p.xp}</span>
+      {p.has_dgw && <span className="mp-dgw">DGW</span>}
+    </div>
+  )
+
+  return (
+    <div className="mini-pitch">
+      {['GK', 'DEF', 'MID', 'FWD'].map(pos => (
+        <div key={pos} className="mp-row">
+          {byPos[pos].map(p => <PlayerPill key={p.id} p={p} />)}
+        </div>
+      ))}
+      {showBench && bench && bench.length > 0 && (
+        <div className="mp-bench-row">
+          <span className="mp-bench-label">Bench</span>
+          <div className="mp-bench-players">
+            {bench.map(p => <PlayerPill key={p.id} p={p} isBench />)}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function ChipStrategyView({ data, managerId, onFetch }) {
+  const [expandedChip, setExpandedChip] = useState(null)
+  const [expandedEnabler, setExpandedEnabler] = useState(null)
+
+  if (!managerId) return <div className="view"><p className="no-manager-msg">Link your FPL account in the top-right menu to view chip strategy.</p></div>
+  if (!data) return <div className="view"><p className="no-manager-msg">Loading chip strategy...</p></div>
+  if (data.error) return <div className="view"><div className="error-msg">{data.error}</div></div>
+
+  const ChipIcon = ({ chip, size = 16 }) => {
+    const Icon = CHIP_ICON_MAP[chip] || Target
+    return <Icon size={size} strokeWidth={1.5} />
+  }
+
+  return (
+    <div className="view chips-view">
+      <div className="manager-input">
+        <button onClick={onFetch}>Refresh</button>
+      </div>
+
+      {/* This Week — the first thing a player wants to know */}
+      {data.this_week && (
+        <div className={`chip-this-week ${data.this_week.action === 'play' ? 'chip-this-week-play' : ''}`}>
+          <div className="chip-this-week-gw">GW{data.current_gw}</div>
+          {data.this_week.action === 'play' ? (
+            <div className="chip-this-week-content">
+              <span className="chip-this-week-action">
+                <ChipIcon chip={data.this_week.chip} size={18} />
+                Play {data.this_week.label}
+              </span>
+              <span className="chip-this-week-reason">{data.this_week.reason}</span>
+            </div>
+          ) : (
+            <div className="chip-this-week-content">
+              <span className="chip-this-week-action">No chip this week</span>
+              <span className="chip-this-week-reason">{data.this_week.reason}</span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Season Chip Plan */}
+      {data.plan?.length > 0 && (
+        <>
+          <h3>Season chip plan</h3>
+          <div className="chip-plan">
+            {data.plan.map((p, i) => (
+              <div key={i} className={`chip-plan-row chip-plan-${p.verdict}`}>
+                <span className="chip-plan-icon"><ChipIcon chip={p.chip} /></span>
+                <div className="chip-plan-info">
+                  <span className="chip-plan-label">{p.label}</span>
+                  <span className="chip-plan-reason">{p.reason}</span>
+                </div>
+                <div className="chip-plan-target">
+                  <span className="chip-plan-target-label">Target</span>
+                  <span className="chip-plan-target-val">{p.target || '—'}</span>
+                </div>
+                {p.action_now && (
+                  <span className="chip-plan-action">{p.action_now}</span>
+                )}
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+
+      {/* Chips used + reset info */}
+      {data.chips_used?.length > 0 && (
+        <div className="chips-used-section">
+          <div className="chips-used-row">
+            {data.chips_used.map((c, i) => (
+              <span key={i} className="chip-used-badge">
+                {c.name} <span className="chip-gw">GW{c.event}</span>
+              </span>
+            ))}
+          </div>
+          {data.first_half && data.second_half_resets?.length > 0 && (
+            <div className="chip-reset-note">
+              <Shuffle size={14} strokeWidth={1.5} />
+              <span>Resets at GW{data.reset_gw}: {data.second_half_resets.join(', ')} available again</span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* DGW/BGW status */}
+      {!data.has_dgw_scheduled && !data.has_bgw_scheduled && (
+        <div className="chip-dgw-status">
+          <CalendarDays size={16} strokeWidth={1.5} />
+          <span>No DGWs or BGWs scheduled yet — typically announced Feb-April</span>
+        </div>
+      )}
+      {data.dgw_gameweeks?.length > 0 && (
+        <div className="chip-dgw-status chip-dgw-status-active">
+          <CalendarDays size={16} strokeWidth={1.5} />
+          <span>DGWs confirmed: {data.dgw_gameweeks.map(g => `GW${g}`).join(', ')}</span>
+        </div>
+      )}
+      {data.bgw_gameweeks?.length > 0 && (
+        <div className="chip-dgw-status chip-bgw-status-active">
+          <CalendarDays size={16} strokeWidth={1.5} />
+          <span>BGWs confirmed: {data.bgw_gameweeks.map(g => `GW${g}`).join(', ')}</span>
+        </div>
+      )}
+
+      {/* Fixture schedule */}
+      {data.schedule?.length > 0 && (
+        <div className="chip-schedule-section">
+          <button className="chip-expand-btn" onClick={() => setExpandedChip(expandedChip === 'schedule' ? null : 'schedule')}>
+            {expandedChip === 'schedule' ? <ChevronUp size={14} strokeWidth={1.5} /> : <ChevronDown size={14} strokeWidth={1.5} />}
+            {expandedChip === 'schedule' ? 'Hide fixture schedule' : 'Show fixture schedule'}
+          </button>
+          {expandedChip === 'schedule' && (
+            <div className="chip-schedule">
+              {data.schedule.map(s => (
+                <div key={s.event} className={`sched-gw ${s.is_dgw ? 'sched-dgw' : ''} ${s.is_bgw ? 'sched-bgw' : ''}`}>
+                  <span className="sched-num">GW{s.event}</span>
+                  {s.teams_dgw > 0 && <span className="sched-tag sched-tag-dgw">{s.teams_dgw} DGW</span>}
+                  {s.teams_blank > 0 && <span className="sched-tag sched-tag-blank">{s.teams_blank} blank</span>}
+                  {s.squad_dgw > 0 && <span className="sched-squad-note">{s.squad_dgw} in your squad</span>}
+                  {s.squad_blank > 0 && <span className="sched-squad-note sched-squad-warn">{s.squad_blank} blanking</span>}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Wildcard as enabler */}
+      {data.wildcard && (
+        <>
+          <h3>Wildcard</h3>
+          <div className="wc-enabler">
+            <div className="wc-header">
+              <div className="wc-header-left">
+                <ChipIcon chip={data.wildcard.chip} />
+                <span className="wc-label">{data.wildcard.label}</span>
+                <span className={`wc-urgency wc-urgency-${data.wildcard.urgency}`}>
+                  {data.wildcard.urgency} urgency
+                </span>
+              </div>
+              <span className="wc-transfers">{data.wildcard.transfers_needed} transfers to optimal</span>
+            </div>
+
+            {data.wildcard.enables?.length > 0 && (
+              <div className="wc-enables">
+                <span className="wc-enables-title">What wildcard unlocks</span>
+                {data.wildcard.enables.map((e, idx) => {
+                  const isExp = expandedEnabler === idx
+                  return (
+                    <div key={idx} className="wc-enable-row">
+                      <div className="wc-enable-header" onClick={() => setExpandedEnabler(isExp ? null : idx)}>
+                        <Link2 size={14} strokeWidth={1.5} />
+                        <span className="wc-enable-chip">{e.target_label} GW{e.target_gw}</span>
+                        <span className="wc-enable-compare">
+                          {e.without_wc} → {e.with_wc} xP
+                        </span>
+                        <span className="wc-enable-uplift" style={{ color: e.uplift > 0 ? 'var(--green)' : 'var(--text-muted)' }}>
+                          +{e.uplift} xP
+                        </span>
+                        {e.xi && (isExp ? <ChevronUp size={14} strokeWidth={1.5} /> : <ChevronDown size={14} strokeWidth={1.5} />)}
+                      </div>
+                      {isExp && e.xi && (
+                        <MiniPitch xi={e.xi} bench={e.bench} captain={e.captain} showBench />
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+
+            {/* Transfers in/out */}
+            {data.wildcard.transfers_out?.length > 0 && (
+              <div className="wc-transfers-section">
+                <button className="chip-expand-btn" onClick={() => setExpandedChip(expandedChip === 'wc-transfers' ? null : 'wc-transfers')}>
+                  {expandedChip === 'wc-transfers' ? <ChevronUp size={14} strokeWidth={1.5} /> : <ChevronDown size={14} strokeWidth={1.5} />}
+                  {expandedChip === 'wc-transfers' ? 'Hide transfers' : `Show ${data.wildcard.transfers_needed} transfers`}
+                </button>
+                {expandedChip === 'wc-transfers' && (
+                  <div className="wc-transfer-lists">
+                    <div className="wc-transfer-col">
+                      <span className="wc-transfer-heading wc-transfer-out-heading">Sell</span>
+                      {data.wildcard.transfers_out.map(t => (
+                        <div key={t.id} className="wc-transfer-row wc-transfer-out">
+                          <span className="wc-transfer-name">{t.name}</span>
+                          <span className="wc-transfer-meta">{t.pos} · {t.team}</span>
+                          <span className="wc-transfer-xp">{t.xp_next_5} xP</span>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="wc-transfer-col">
+                      <span className="wc-transfer-heading wc-transfer-in-heading">Buy</span>
+                      {data.wildcard.transfers_in.map(t => (
+                        <div key={t.id} className="wc-transfer-row wc-transfer-in">
+                          <span className="wc-transfer-name">{t.name}</span>
+                          <span className="wc-transfer-meta">{t.pos} · {t.team} · £{t.price}m</span>
+                          <span className="wc-transfer-xp">{t.xp_next_5} xP</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <button className="chip-expand-btn" onClick={() => setExpandedChip(expandedChip === 'wc' ? null : 'wc')}>
+              {expandedChip === 'wc' ? <ChevronUp size={14} strokeWidth={1.5} /> : <ChevronDown size={14} strokeWidth={1.5} />}
+              {expandedChip === 'wc' ? 'Hide optimal squad' : 'Show optimal squad'}
+            </button>
+            {expandedChip === 'wc' && (
+              <MiniPitch xi={data.wildcard.xi} bench={data.wildcard.bench} captain={data.wildcard.captain} showBench />
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
+
+function ProbabilitiesView({ data }) {
+  const [view, setView] = useState('cs')
+  if (data?.error) return <div className="card">{data.error}</div>
+
+  const events = data.events || []
+  const csData = data.clean_sheets || []
+  const goalData = data.goal_scorers || []
+
+  const probBar = (val) => {
+    const pct = Math.round(val * 100)
+    const color = pct >= 30 ? 'var(--green)' : pct >= 15 ? 'var(--accent)' : 'var(--text-muted)'
+    return (
+      <div className="prob-bar-wrap">
+        <div className="prob-bar-fill" style={{ width: `${pct}%`, background: color }} />
+        <span className="prob-bar-label">{pct}%</span>
+      </div>
+    )
+  }
+
+  return (
+    <div className="view probabilities-view">
+      <div className="prob-toggle">
+        <button className={view === 'cs' ? 'active' : ''} onClick={() => setView('cs')}>Clean Sheets</button>
+        <button className={view === 'goals' ? 'active' : ''} onClick={() => setView('goals')}>Goal Scorers</button>
+      </div>
+
+      {view === 'cs' && (
+        <>
+          <p className="view-subtitle">Average CS probability across each team's DEF/GK per fixture</p>
+          {events.map(ev => {
+            const evData = csData.filter(c => c.event === ev)
+            if (!evData.length) return null
+            return (
+              <div key={ev} className="prob-gw-section">
+                <h3>GW {ev}</h3>
+                <table className="data-table">
+                  <thead>
+                    <tr><th>Team</th><th>Opponent</th><th>H/A</th><th>CS Probability</th></tr>
+                  </thead>
+                  <tbody>
+                    {evData.map((c, i) => (
+                      <tr key={i}>
+                        <td className="name">{c.team}</td>
+                        <td>{c.opponent}</td>
+                        <td>{c.is_home ? 'H' : 'A'}</td>
+                        <td>{probBar(c.cs_probability)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )
+          })}
+        </>
+      )}
+
+      {view === 'goals' && (
+        <>
+          <p className="view-subtitle">P(at least 1 goal) per fixture — Poisson approximation from expected goals</p>
+          {events.map(ev => {
+            const evData = goalData.filter(g => g.event === ev).slice(0, 20)
+            if (!evData.length) return null
+            return (
+              <div key={ev} className="prob-gw-section">
+                <h3>GW {ev}</h3>
+                <table className="data-table">
+                  <thead>
+                    <tr><th>Player</th><th>Team</th><th>Opp</th><th>Pos</th><th>xG</th><th>P(Goal)</th></tr>
+                  </thead>
+                  <tbody>
+                    {evData.map((g, i) => (
+                      <tr key={i}>
+                        <td className="name">{g.web_name}</td>
+                        <td>{g.team}</td>
+                        <td>{g.opponent} {g.is_home ? '(H)' : '(A)'}</td>
+                        <td><span className={`pos pos-${g.pos}`}>{g.pos}</span></td>
+                        <td>{g.expected_goals.toFixed(2)}</td>
+                        <td>{probBar(g.goal_probability)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )
+          })}
+        </>
+      )}
+    </div>
+  )
+}
+
+function AccuracyView({ data }) {
+  if (data?.error) return <div className="card">{data.error}</div>
+  const fdrColor = (rmse, baseline) => rmse < baseline ? 'var(--green)' : 'var(--red)'
+  return (
+    <div className="accuracy-view">
+      <div className="stat-row">
+        <div className="stat-card">
+          <span className="stat-label">Model RMSE</span>
+          <span className="stat-value">{data.overall_rmse}</span>
+        </div>
+        <div className="stat-card">
+          <span className="stat-label">Baseline RMSE</span>
+          <span className="stat-value">{data.baseline_rmse}</span>
+        </div>
+        <div className="stat-card">
+          <span className="stat-label">Improvement</span>
+          <span className="stat-value" style={{ color: data.improvement_pct > 0 ? 'var(--green)' : 'var(--red)' }}>
+            {data.improvement_pct > 0 ? '+' : ''}{data.improvement_pct}%
+          </span>
+        </div>
+        <div className="stat-card">
+          <span className="stat-label">Predictions</span>
+          <span className="stat-value">{data.total_predictions?.toLocaleString()}</span>
+        </div>
+      </div>
+
+      <div className="card">
+        <h3>Per Gameweek</h3>
+        <div className="data-table-wrap">
+          <table className="data-table">
+            <thead><tr><th>GW</th><th>Model RMSE</th><th>Baseline</th><th>Better?</th><th>Players</th></tr></thead>
+            <tbody>
+              {data.by_gw?.map(gw => (
+                <tr key={gw.event}>
+                  <td>{gw.event}</td>
+                  <td style={{ color: fdrColor(gw.rmse, gw.baseline_rmse) }}>{gw.rmse}</td>
+                  <td>{gw.baseline_rmse}</td>
+                  <td style={{ color: gw.rmse < gw.baseline_rmse ? 'var(--green)' : 'var(--red)' }}>
+                    {gw.rmse < gw.baseline_rmse ? 'Yes' : 'No'}
+                  </td>
+                  <td>{gw.n_players}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="accuracy-grid">
+        <div className="card">
+          <h3>By Position</h3>
+          <div className="data-table-wrap">
+            <table className="data-table">
+              <thead><tr><th>Pos</th><th>RMSE</th><th>N</th></tr></thead>
+              <tbody>
+                {Object.entries(data.by_position || {}).map(([pos, d]) => (
+                  <tr key={pos}><td>{pos}</td><td>{d.rmse}</td><td>{d.n}</td></tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div className="card">
+          <h3>By Return Bucket</h3>
+          <div className="data-table-wrap">
+            <table className="data-table">
+              <thead><tr><th>Bucket</th><th>Model</th><th>Baseline</th><th>N</th></tr></thead>
+              <tbody>
+                {Object.entries(data.by_bucket || {}).map(([b, d]) => (
+                  <tr key={b}>
+                    <td style={{ textTransform: 'capitalize' }}>{b}</td>
+                    <td style={{ color: fdrColor(d.model_rmse, d.baseline_rmse) }}>{d.model_rmse}</td>
+                    <td>{d.baseline_rmse}</td>
+                    <td>{d.n}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {data.recent_calls && (
+        <div className="accuracy-grid">
+          <div className="card">
+            <h3>Biggest Misses (GW{data.recent_calls.event})</h3>
+            <div className="data-table-wrap">
+              <table className="data-table">
+                <thead><tr><th>Player</th><th>Pred</th><th>Actual</th><th>Miss</th></tr></thead>
+                <tbody>
+                  {data.recent_calls.biggest_misses?.map((c, i) => (
+                    <tr key={i}>
+                      <td>{c.player} <span className="meta">{c.pos} · {c.team}</span></td>
+                      <td>{c.predicted}</td>
+                      <td>{c.actual}</td>
+                      <td style={{ color: 'var(--red)' }}>{c.diff}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div className="card">
+            <h3>Best Calls (GW{data.recent_calls.event})</h3>
+            <div className="data-table-wrap">
+              <table className="data-table">
+                <thead><tr><th>Player</th><th>Pred</th><th>Actual</th><th>Diff</th></tr></thead>
+                <tbody>
+                  {data.recent_calls.best_calls?.map((c, i) => (
+                    <tr key={i}>
+                      <td>{c.player} <span className="meta">{c.pos} · {c.team}</span></td>
+                      <td>{c.predicted}</td>
+                      <td>{c.actual}</td>
+                      <td style={{ color: 'var(--green)' }}>{c.diff}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function FixtureTickerView({ data }) {
+  if (!data || data.length === 0) return <div className="card">No fixture ticker data</div>
+  const items = Array.isArray(data) ? data : []
+  const fdrClass = d => d <= 2 ? 'fdr-easy' : d >= 4 ? 'fdr-hard' : 'fdr-mid'
+  return (
+    <div className="ticker-view">
+      <div className="data-table-wrap">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>Player</th>
+              <th>Team</th>
+              <th>Pos</th>
+              {items[0]?.fixtures?.map((_, i) => <th key={i}>GW{items[0].fixtures[i]?.event}</th>)}
+              <th>Total xP</th>
+              <th>Avg xP</th>
+            </tr>
+          </thead>
+          <tbody>
+            {items.map(p => (
+              <tr key={p.player_id}>
+                <td className="player-name-cell">{p.web_name}</td>
+                <td>{p.team}</td>
+                <td><span className={`pos-badge pos-${p.pos}`}>{p.pos}</span></td>
+                {p.fixtures.map((f, i) => (
+                  <td key={i} className={`ticker-cell ${fdrClass(f.difficulty)}`}>
+                    <span className="ticker-opp">{f.is_home ? '' : '@'}{f.opponent}</span>
+                    <span className="ticker-xp">{f.xp.toFixed(1)}</span>
+                  </td>
+                ))}
+                <td className="ticker-total">{p.total_xp.toFixed(1)}</td>
+                <td>{p.avg_xp.toFixed(1)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  )
+}
+
+function PriceWatchView({ data }) {
+  if (!data) return <div className="card">No price data</div>
+  return (
+    <div className="price-watch-view">
+      <div className="price-watch-grid">
+        <div className="card">
+          <h3 style={{ color: 'var(--green)' }}>Likely Risers</h3>
+          <div className="data-table-wrap">
+            <table className="data-table">
+              <thead><tr><th>Player</th><th>Price</th><th>Own%</th><th>Net In</th><th>xP</th><th>Conf</th></tr></thead>
+              <tbody>
+                {data.risers?.map(p => (
+                  <tr key={p.player_id}>
+                    <td>{p.web_name} <span className="meta">{p.pos} · {p.team}</span></td>
+                    <td>{p.price_display}</td>
+                    <td>{p.ownership}%</td>
+                    <td style={{ color: 'var(--green)' }}>+{p.net_transfers?.toLocaleString()}</td>
+                    <td>{p.xp?.toFixed(1)}</td>
+                    <td><span className={`conf-badge conf-${p.confidence}`}>{p.confidence}</span></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div className="card">
+          <h3 style={{ color: 'var(--red)' }}>Likely Fallers</h3>
+          <div className="data-table-wrap">
+            <table className="data-table">
+              <thead><tr><th>Player</th><th>Price</th><th>Own%</th><th>Net Out</th><th>xP</th><th>Conf</th></tr></thead>
+              <tbody>
+                {data.fallers?.map(p => (
+                  <tr key={p.player_id}>
+                    <td>{p.web_name} <span className="meta">{p.pos} · {p.team}</span></td>
+                    <td>{p.price_display}</td>
+                    <td>{p.ownership}%</td>
+                    <td style={{ color: 'var(--red)' }}>{p.net_transfers?.toLocaleString()}</td>
+                    <td>{p.xp?.toFixed(1)}</td>
+                    <td><span className={`conf-badge conf-${p.confidence}`}>{p.confidence}</span></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function SetPieceView({ data }) {
+  if (!data || data.length === 0) return <div className="card">No set piece data</div>
+  return (
+    <div className="setpiece-view">
+      <div className="data-table-wrap">
+        <table className="data-table">
+          <thead>
+            <tr><th>Player</th><th>Team</th><th>Pos</th><th>Pens</th><th>Corners</th><th>FKs</th><th>xP</th><th>Own%</th></tr>
+          </thead>
+          <tbody>
+            {data.map(p => (
+              <tr key={p.player_id}>
+                <td className="player-name-cell">{p.web_name}</td>
+                <td>{p.team}</td>
+                <td><span className={`pos-badge pos-${p.pos}`}>{p.pos}</span></td>
+                <td>{p.penalties ? <span className="sp-yes">1st</span> : <span className="sp-no">-</span>}</td>
+                <td>{p.corners ? <span className="sp-yes">Yes</span> : <span className="sp-no">-</span>}</td>
+                <td>{p.free_kicks ? <span className="sp-yes">Yes</span> : <span className="sp-no">-</span>}</td>
+                <td>{p.xp?.toFixed(2)}</td>
+                <td>{p.ownership}%</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  )
+}
+
+function PlayerRiskView({ data, managerId, onFetch }) {
+  if (!managerId) return <div className="card">Link your FPL account to see squad risk analysis</div>
+  if (!data) return <div className="card"><button className="btn-primary" onClick={onFetch}>Load Squad Risk</button></div>
+  if (data.length === 0) return <div className="card">No risk data available</div>
+  return (
+    <div className="risk-view">
+      {data.map(p => (
+        <div key={p.player_id} className={`risk-card risk-${p.risk_score >= 50 ? 'high' : p.risk_score >= 25 ? 'med' : 'low'}`}>
+          <div className="risk-header">
+            <span className="risk-player">{p.web_name}</span>
+            <span className="risk-meta">{p.pos} · {p.team}</span>
+            <span className="risk-score">{p.risk_score}</span>
+          </div>
+          <div className="risk-bars">
+            <div className="risk-bar-fill" style={{ width: `${Math.min(p.risk_score, 100)}%` }} />
+          </div>
+          <div className="risk-details">
+            {p.risks?.map((r, i) => (
+              <div key={i} className={`risk-item risk-severity-${r.severity}`}>
+                <span className="risk-type">{r.type.replace('_', ' ')}</span>
+                <span className="risk-detail">{r.detail}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      ))}
+    </div>
+  )
+}
 
 export default App

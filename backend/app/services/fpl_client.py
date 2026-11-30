@@ -205,6 +205,13 @@ async def get_manager_info(manager_id: int):
         return r.json()
 
 
+async def get_manager_history(manager_id: int):
+    async with httpx.AsyncClient() as client:
+        r = await client.get(f"{FPL_BASE}/entry/{manager_id}/history/")
+        r.raise_for_status()
+        return r.json()
+
+
 async def get_livefpl_eo(event: int) -> dict:
     """Fetch effective ownership from LiveFPL for a given GW.
     Returns {player_id: eo_percentage}. Cached for 5 minutes."""
