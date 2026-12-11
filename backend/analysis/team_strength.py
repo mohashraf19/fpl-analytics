@@ -163,6 +163,29 @@ def predict_fixture(
     }
 
 
+def predict_team_xg(
+    is_home: bool,
+    own_attack: float,
+    own_defence: float,
+    opp_attack: float,
+    opp_defence: float,
+    home_advantage: float,
+) -> tuple[float, float]:
+    """(own team's expected goals for, expected goals against) for one fixture.
+
+    Composes attack x defence x home advantage into the single number the
+    attacking/defensive component models should actually condition on, instead
+    of leaving a gradient-boosted model to rediscover the multiplicative
+    interaction from opp_attack/own_attack/opp_defence/own_defence taken
+    separately — which `team_strength.predict_fixture` already computes and
+    which previously went unused as a feature."""
+    if is_home:
+        pred = predict_fixture(own_attack, own_defence, opp_attack, opp_defence, home_advantage)
+        return pred["xg_h"], pred["xg_a"]
+    pred = predict_fixture(opp_attack, opp_defence, own_attack, own_defence, home_advantage)
+    return pred["xg_a"], pred["xg_h"]
+
+
 def print_report(result: dict, teams: dict[int, str]) -> None:
     print(f"\n{'='*60}")
     print(f"TEAM STRENGTH — Dixon-Coles on xG (decay half-life: 8 GWs)")

@@ -147,15 +147,45 @@ constantly during development.
 **The evaluation harness is built in phase 1, before any model beyond the baseline.**
 If the harness is written after the model, I will unconsciously tune to the test set.
 
+- **One harness, one place.** `analysis/evaluate.py` is the only place model and
+  baseline are compared. It recomputes the baseline from data (never a pasted
+  constant), scores both on **identical rows**, and reports every number against
+  three populations: all rows, played (1+ min), started (60+ min). Report the
+  population alongside any RMSE — a figure without one is meaningless, and that
+  omission is exactly what produced a phantom +41%.
 - **Baseline:** mean points over last 5 appearances. Every model must beat this, and the
   margin is the only evidence that a model is working.
 - **Walk-forward only.** For gameweek `N`, train and compute features using data from
   gameweeks `< N` exclusively. A random train/test split leaks future information and is
   always wrong here.
-- **Metrics:** RMSE primary, MAE secondary.
-- **Always segment results by return bucket:** zeros, blanks (≤2 pts), tickers (3-4),
-  haulers (5+). Aggregate RMSE hides the thing I care about. A model can look great while
-  being useless at identifying haulers, which is the only decision that moves rank.
+- **Two metric families, two jobs. Don't mix them up.**
+  - **Accuracy of the estimate:** RMSE primary, MAE secondary, plus a calibration
+    curve (bin by predicted xP, compare mean predicted against mean actual).
+  - **Quality of the decision:** Spearman rank correlation, and haul rate in the
+    top N per gameweek. This is what actually moves rank.
+- **Segment by return bucket — but never judge hauler identification by hauler RMSE.**
+  Bucket RMSE is useful for spotting where the estimate is biased. It is *not* a
+  measure of whether the model finds haulers, and reading it that way sends you
+  the wrong direction. A predictor of the true conditional mean minimises RMSE by
+  construction, and therefore scores badly on any bucket selected by outcome —
+  conditioning on `actual >= 5` keeps only the cases where reality beat the mean.
+  The last-5 baseline "wins" that bucket purely by being noisy: it guesses high
+  sometimes, so it occasionally lands near a haul. The only way to copy that is to
+  widen your own predictions, which costs accuracy everywhere else.
+
+  Measured on this project's data, the two families disagree completely:
+
+  | | Model | Baseline |
+  |---|---|---|
+  | Hauler-bucket RMSE | 5.63 | 4.81 *(baseline "wins")* |
+  | Spearman rank corr | **0.409** | 0.199 |
+  | Haul rate in top 1 | **40.0%** | 10.0% |
+  | Haul rate in top 5 | **38.0%** | 18.0% |
+  | Avg points, top pick | **4.40** | 1.30 |
+
+  Base haul rate is 18.8%. The model is roughly 4x better than the baseline at the
+  job that matters and "17% worse" at a metric that cannot measure it. `HAUL_UPLIFT_SCALE`
+  exists because someone optimised the wrong one.
 - Also segment by position. GK/DEF and MID/FWD fail in different ways.
 - Report the baseline's number alongside every model's number, every time.
 
@@ -182,11 +212,25 @@ Current phase: **4+ — component models active, season sim working.**
       0-minute players so classifier learns who gets benched.
 - [x] **Phase 4 — Component models.** Goals, assists, bonus use mean+Q75 quantile
       regression blended by P(haul). CS uses sigmoid calibration + 0.8/0.2 blend
-      with rolling cs_rate. Haul uplift (P(haul)>0.18, scale 2.0). Walk-forward xP
-      RMSE: 2.166 (baseline 3.670, +41.0%). Season sim: 788 pts over 11 GWs
-      (+31.8% vs avg). Features include: opponent strength, home/away, set-piece
-      flags, congestion, rotation pressure, interaction terms. Chip timing
-      (TC/BB/WC), auto-sub, multi-transfer combos (up to 5 banked FTs).
+      with rolling cs_rate. Haul uplift (P(haul)>0.18, scale 2.0). Features
+      include: opponent strength, home/away, congestion, rotation pressure,
+      interaction terms. Chip timing (TC/BB/WC), auto-sub, multi-transfer
+      combos (up to 5 banked FTs).
+
+      **Honest walk-forward numbers** (`analysis/evaluate.py`, model and baseline
+      scored on identical rows):
+
+      | Population | n | Model | Baseline | Delta |
+      |---|---|---|---|---|
+      | all rows | 3310 | 2.928 | 3.567 | +17.9% |
+      | played (1+ min) | 2570 | 3.148 | 3.474 | +9.4% |
+      | started (60+ min) | 1934 | 3.423 | 3.453 | **+0.9%** |
+
+      The previously reported "RMSE 2.166, +41.0%" was a population artifact:
+      the baseline was measured only on 60+ minute rows while the model was
+      measured on every row, roughly half of which are zero-minute and trivially
+      predictable. On the population where decisions actually get made — players
+      who start — the model is currently level with a last-5 mean.
 - [ ] **Phase 5 — Derived signals.** Form-vs-luck (xG90 over/underperformance over a 4-6
       match window), risers (slope of minutes share and shot share vs season baseline),
       team momentum. `analysis/derived_signals.py` exists with form-vs-luck.
@@ -194,9 +238,21 @@ Current phase: **4+ — component models active, season sim working.**
       optimiser in `analysis/optimiser.py`. LiveFPL EO integration planned.
 
 ### Remaining improvements
-- Hauler RMSE still above baseline (5.532 vs 4.984) — structural ceiling of component models
+- **Haulers are worse than baseline in every population** (5.51 vs 4.80 on 60+ min,
+  -15%). Root cause is structural, not a tuning problem: composing through
+  expectations caps xP at ~7-8 while haulers return 9-20. The mean+Q75 blend meant
+  to fix this is inert — P(goals=0)=0.96, so the 75th percentile of the target is
+  zero and the blend pulls predictions *down*. Fix is distributional: model λ per
+  component, compose `Σ_k P(k)·pts(k)`. That removes the Q75 blend and the
+  `HAUL_UPLIFT_SCALE` hack together and yields P(haul) natively.
+- Snapshot `cop`, `status`, `penalties_order` and set-piece order per GW at sync
+  time. They were removed from all training feature lists because only current
+  values exist, which leaked present-day state onto historical rows. Availability
+  is now applied live via `apply_availability`, but as features they are gone
+  until there is history to train on.
+- Populate `player_fixture.effective_ownership`. Until then the captaincy
+  differential term runs on a neutral constant (see `NEUTRAL_OWNERSHIP`).
 - Historical seasons data for better early-GW training
-- LiveFPL EO integration for differential strategy
 - Press conference NLP for rotation signals (lowest priority)
 
 ## Code conventions

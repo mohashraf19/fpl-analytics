@@ -22,7 +22,6 @@ import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import numpy as np
-from sklearn.ensemble import GradientBoostingClassifier
 from sqlalchemy.orm import Session
 
 from app.db import engine
@@ -30,7 +29,22 @@ from app.models import Player, Team
 
 HAUL_THRESHOLD = 5
 HAUL_BONUS = 3.0
-DIFFERENTIAL_BONUS = 1.5  # max bonus for 0% ownership captain
+# Captaincy is a pick-ONE decision where upside dominates: a doubled haul wins
+# the week, a doubled blank is recoverable. So the distribution's ceiling (90th
+# percentile return) is exactly the right lens — the experiment showed ranking
+# by ceiling gave the best actual points for the single top pick. This weight
+# tilts the captain value toward ceiling without discarding the mean.
+CEILING_BONUS = 0.35
+# Max bonus for a 0%-owned captain. Weakened 1.5 -> 0.75: at 1.5 the ownership
+# swing (up to 1.5) could flip a clearly-better pick — e.g. a 3%-owned McBurnie
+# outranking Haaland despite lower xP AND lower p_haul, purely on ownership. The
+# model-merit gap between premium captains is ~1pt, so 0.75 lets ownership break
+# near-ties and surface differentials just below, but not override a better pick.
+DIFFERENTIAL_BONUS = 0.75
+# Used in the walk-forward backtest, where no point-in-time ownership exists.
+# Constant across candidates, so the differential term cancels and cannot
+# flatter the result. Live scoring still passes real current ownership.
+NEUTRAL_OWNERSHIP = 50.0
 ATTACKING_BONUS = {1: -2.0, 2: -1.0, 3: 0.5, 4: 1.0}  # captaincy favours attackers
 
 HAUL_FEATURES = [
@@ -45,12 +59,18 @@ HAUL_FEATURES = [
 
 
 def _captain_value(xp: float, p_haul: float, ownership: float,
-                   element_type: int = 3, goal_threat: float = 0.0) -> float:
-    """Score a captain pick. Favours attacking positions and goal threat."""
+                   element_type: int = 3, goal_threat: float = 0.0,
+                   ceiling: float = 0.0) -> float:
+    """Score a captain pick. Favours attacking positions, goal threat, and
+    upside (the distribution's 90th-percentile ceiling)."""
     diff_factor = 1.0 - min(ownership, 100.0) / 100.0
     pos_bonus = ATTACKING_BONUS.get(element_type, 0.0)
     attack_bonus = min(goal_threat, 1.0) * 2.0
-    return 2 * xp + HAUL_BONUS * p_haul + DIFFERENTIAL_BONUS * diff_factor + pos_bonus + attack_bonus
+    # Reward ceiling ABOVE the mean (the upside the mean can't see). Subtracting
+    # xp avoids double-counting the level already in 2*xp.
+    ceiling_bonus = CEILING_BONUS * max(ceiling - xp, 0.0)
+    return (2 * xp + HAUL_BONUS * p_haul + DIFFERENTIAL_BONUS * diff_factor
+            + pos_bonus + attack_bonus + ceiling_bonus)
 
 
 def walk_forward_captain_backtest(feature_rows: list[dict], players: dict[int, object]) -> dict:
@@ -65,7 +85,7 @@ def walk_forward_captain_backtest(feature_rows: list[dict], players: dict[int, o
     Returns per-GW results and aggregate stats.
     """
     from analysis.component_models import _blend_xp
-    from analysis.scoring_rules import compute_expected_points
+    from analysis.scoring_rules import compute_expected_points, compute_points_distribution
 
     events = sorted(set(r["event"] for r in feature_rows))
     if len(events) < 3:
@@ -79,18 +99,10 @@ def walk_forward_captain_backtest(feature_rows: list[dict], players: dict[int, o
         if not train or not test:
             continue
 
-        # Train haul classifier
-        X_train = np.array([[r[f] for f in HAUL_FEATURES] for r in train])
-        y_train = np.array([1 if r["actual_points"] >= HAUL_THRESHOLD else 0 for r in train])
-
-        clf = GradientBoostingClassifier(
-            n_estimators=100, max_depth=3, learning_rate=0.1, random_state=42,
-        )
-        clf.fit(X_train, y_train)
-
-        X_test = np.array([[r[f] for f in HAUL_FEATURES] for r in test])
-        probs = clf.predict_proba(X_test)
-        haul_idx = list(clf.classes_).index(1) if 1 in clf.classes_ else -1
+        # P(haul) is the native distributional probability (compute_points_distribution
+        # below), not a separately-trained classifier. The classifier was retired after
+        # an A/B showed identical captain picks every GW and the distributional p_haul
+        # is calibrated + monotonic.
 
         # Score each player
         candidates = []
@@ -119,12 +131,32 @@ def walk_forward_captain_backtest(feature_rows: list[dict], players: dict[int, o
             )
             blended = _blend_xp(xp["total_xp"], r["pts_per_app"])
 
-            p_haul = float(probs[j][haul_idx]) if haul_idx >= 0 else 0.0
-            ownership = float(p.selected_by_percent or 0)
+            dist = compute_points_distribution(
+                element_type=r["element_type"],
+                expected_minutes=r["avg_minutes"],
+                expected_goals=r["xg_per90"] * r["avg_minutes"] / 90,
+                expected_assists=r["xa_per90"] * r["avg_minutes"] / 90,
+                expected_cs_prob=r["cs_rate"],
+                expected_bonus=r["bonus_per_app"],
+                expected_defcon_prob=r["defcon_rate"],
+                expected_goals_conceded=r["gc_per90"] * r["avg_minutes"] / 90,
+                expected_saves=r["saves_per90"] * r["avg_minutes"] / 90,
+            )
+
+            p_haul = dist["p_haul"]
+
+            # LEAK: Player.selected_by_percent is CURRENT ownership with no
+            # history (see models.py — only player_fixture.effective_ownership
+            # could hold point-in-time values, and it is unpopulated). Using it
+            # here fed the backtest information from the future: a player who
+            # exploded in GW20 carries high ownership today, so a GW6 row would
+            # "know" that. Held neutral until EO is actually captured per GW.
+            ownership = NEUTRAL_OWNERSHIP
 
             goal_threat = r["xg_per90"] + r["goals_per90"]
             cv = _captain_value(blended, p_haul, ownership,
-                               element_type=r["element_type"], goal_threat=goal_threat)
+                               element_type=r["element_type"], goal_threat=goal_threat,
+                               ceiling=dist["ceiling"])
 
             candidates.append({
                 "player_id": pid,
@@ -204,39 +236,6 @@ def walk_forward_captain_backtest(feature_rows: list[dict], players: dict[int, o
     }
 
     return {"gw_results": gw_results, "summary": summary}
-
-
-def predict_haul_for_next_gw(
-    next_gw_rows: list[dict],
-    historical_rows: list[dict],
-    db: Session,
-) -> list[dict]:
-    """Train on historical data, predict haul probabilities for next GW rows."""
-    if not historical_rows or not next_gw_rows:
-        return []
-
-    X_train = np.array([[r[f] for f in HAUL_FEATURES] for r in historical_rows])
-    y_train = np.array([1 if r["actual_points"] >= HAUL_THRESHOLD else 0 for r in historical_rows])
-
-    clf = GradientBoostingClassifier(
-        n_estimators=100, max_depth=3, learning_rate=0.1, random_state=42,
-    )
-    clf.fit(X_train, y_train)
-
-    X_next = np.array([[r[f] for f in HAUL_FEATURES] for r in next_gw_rows])
-    probs = clf.predict_proba(X_next)
-    haul_idx = list(clf.classes_).index(1) if 1 in clf.classes_ else -1
-
-    results = []
-    for j, r in enumerate(next_gw_rows):
-        p_haul = float(probs[j][haul_idx]) if haul_idx >= 0 else 0.0
-        results.append({
-            "player_id": r["player_id"],
-            "fixture_id": r.get("fixture_id"),
-            "p_haul": round(p_haul, 3),
-        })
-
-    return results
 
 
 if __name__ == "__main__":

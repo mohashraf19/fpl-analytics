@@ -249,8 +249,12 @@ def _build_xp_for_gw(train_rows: list[dict]) -> dict:
 
 
 def _score_rows(test_rows: list[dict], models: dict, players: dict) -> dict[int, float]:
-    """Score test rows using trained models, return {player_id: blended_xp}."""
-    from analysis.component_models import _extract_X, _blend_xp
+    """Score test rows using trained models, return {player_id: served xp}.
+    v10: served value is position-aware (MID/FWD unblended dist mean, GK/DEF blend),
+    mirroring live serving (component_models._served_xp) so the sim measures the
+    policy we actually run."""
+    from analysis.component_models import _extract_X, _served_xp
+    from analysis.scoring_rules import compute_points_distribution
 
     n = len(test_rows)
     if n == 0:
@@ -262,7 +266,6 @@ def _score_rows(test_rows: list[dict], models: dict, players: dict) -> dict[int,
         m, feats = models[name]
         return m.predict(_extract_X(test_rows, feats))
 
-    from analysis.component_models import HAUL_THRESHOLD, HAUL_UPLIFT_SCALE, HAUL_MIN_XP
     from analysis.component_models import _predict_two_stage_minutes, MINUTES_FEATURES
 
     if "minutes_clf" in models:
@@ -272,9 +275,10 @@ def _score_rows(test_rows: list[dict], models: dict, players: dict) -> dict[int,
             mins_models_dict["minutes_start"] = models["minutes_start"][0]
         if "minutes_sub" in models:
             mins_models_dict["minutes_sub"] = models["minutes_sub"][0]
-        mins = _predict_two_stage_minutes(mins_models_dict, _extract_X(test_rows, MINUTES_FEATURES))
+        mins, p60 = _predict_two_stage_minutes(mins_models_dict, _extract_X(test_rows, MINUTES_FEATURES))
     else:
         mins = np.clip(_pred("minutes"), 0, 90)
+        p60 = None
     goals_mean = np.clip(_pred("goals"), 0, None)
     assists_mean = np.clip(_pred("assists"), 0, None)
     bonus_mean = np.clip(_pred("bonus"), 0, 3)
@@ -335,11 +339,23 @@ def _score_rows(test_rows: list[dict], models: dict, players: dict) -> dict[int,
             expected_defcon_prob=r["defcon_rate"],
         )
         pid = r["player_id"]
-        blended = _blend_xp(xp["total_xp"], r["pts_per_app"])
-        if p_haul[i] > HAUL_THRESHOLD and blended >= HAUL_MIN_XP:
-            excess = p_haul[i] - HAUL_THRESHOLD
-            blended += excess * HAUL_UPLIFT_SCALE
-        player_xps[pid] = player_xps.get(pid, 0) + blended
+        # HAUL_UPLIFT_SCALE removed: it inflated the mean for high-P(haul) players,
+        # the exact mean-inflation CLAUDE.md forbids (it "cannot measure hauler
+        # identification" and hurt calibration). Upside now lives in the distribution
+        # (ceiling / native p_haul), not bolted onto the ranking mean.
+        dist = compute_points_distribution(
+            element_type=r["element_type"],
+            expected_minutes=float(mins[i]),
+            expected_goals=float(goals[i]),
+            expected_assists=float(assists[i]),
+            expected_cs_prob=float(cs[i]),
+            expected_bonus=float(bonus[i]),
+            expected_defcon_prob=r["defcon_rate"],
+            expected_goals_conceded=float(gc[i]),
+            expected_saves=float(saves[i]),
+        )
+        served = _served_xp(r["element_type"], xp["total_xp"], r["pts_per_app"], dist["mean"])
+        player_xps[pid] = player_xps.get(pid, 0) + served
 
     return player_xps
 

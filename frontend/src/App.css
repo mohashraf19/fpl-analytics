@@ -3235,6 +3235,198 @@ select:focus {
 .wc-transfer-meta { color: var(--text-muted); font-size: 11px; flex: 1; }
 .wc-transfer-xp { font-family: 'JetBrains Mono', monospace; font-size: 11px; color: var(--text-sec); }
 
+/* Accuracy — method note */
+.acc-method-note {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+.acc-method-badge {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: var(--green);
+  background: var(--green-dim);
+  padding: 3px 8px;
+  border-radius: 4px;
+}
+.acc-method-note strong { color: var(--text); font-weight: 500; }
+
+/* Chip learnable cards */
+.chip-learnable-cards { display: flex; flex-direction: column; gap: 12px; }
+
+.chip-learn-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.chip-learn-play { border-color: var(--green); }
+.chip-learn-use_before { border-color: var(--accent); }
+.chip-learn-wc { border-left: 3px solid var(--accent); }
+
+.clc-header { display: flex; flex-direction: column; gap: 4px; }
+.clc-title-row { display: flex; align-items: center; gap: 8px; }
+.clc-name { font-weight: 500; font-size: 15px; flex: 1; }
+.clc-reason { font-size: 12px; color: var(--text-muted); line-height: 1.4; }
+
+/* Necessity meter */
+.necessity-meter { display: flex; flex-direction: column; gap: 4px; }
+.necessity-label { font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; }
+.necessity-track {
+  position: relative;
+  height: 6px;
+  background: var(--bg-raised);
+  border-radius: 3px;
+  overflow: visible;
+}
+.necessity-fill {
+  height: 100%;
+  border-radius: 3px;
+  transition: width 0.4s ease;
+}
+.necessity-markers { position: absolute; top: 0; left: 0; right: 0; height: 100%; }
+.necessity-marker {
+  position: absolute;
+  top: -2px;
+  width: 1px;
+  height: 10px;
+  background: var(--border);
+}
+.necessity-footer { display: flex; justify-content: space-between; align-items: center; }
+.necessity-score { font-size: 13px; font-weight: 600; font-family: 'JetBrains Mono', monospace; }
+.necessity-urgency { font-size: 11px; font-weight: 500; text-transform: uppercase; letter-spacing: 0.5px; }
+
+/* Section toggles */
+.clc-section { border-top: 1px solid var(--border); padding-top: 8px; }
+.clc-section-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-sec);
+  background: none;
+  border: none;
+  cursor: pointer;
+  padding: 2px 0;
+  font-family: inherit;
+  width: 100%;
+}
+.clc-section-btn:hover { color: var(--text); }
+
+/* Explainer */
+.clc-explainer {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 8px;
+  padding: 10px 12px;
+  background: var(--bg-raised);
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.clc-exp-row { display: flex; flex-direction: column; gap: 2px; }
+.clc-exp-label {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: var(--accent);
+}
+.clc-exp-warn .clc-exp-label { color: var(--red, #ef4444); }
+
+/* Decision flow */
+.decision-flow {
+  margin-top: 8px;
+  padding: 10px 12px;
+  background: var(--bg-raised);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+.df-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  position: relative;
+  padding-bottom: 12px;
+  padding-left: 10px;
+}
+.df-step:last-child { padding-bottom: 0; }
+.df-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  margin-top: 2px;
+  position: relative;
+  z-index: 1;
+}
+.df-dot-yes { background: var(--green); }
+.df-dot-no { background: var(--text-muted); border: 2px solid var(--border); box-sizing: border-box; }
+.df-line {
+  position: absolute;
+  left: 14px;
+  top: 14px;
+  bottom: 0;
+  width: 2px;
+  background: var(--border);
+}
+.df-content { display: flex; flex-direction: column; gap: 1px; flex: 1; }
+.df-check { font-size: 12px; color: var(--text-sec); }
+.df-result { font-size: 11px; font-weight: 500; }
+.df-result-yes { color: var(--green); }
+.df-result-no { color: var(--text-muted); }
+
+/* Chip math */
+.chip-math {
+  margin-top: 8px;
+  padding: 10px 12px;
+  background: var(--bg-raised);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+}
+.cm-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.cm-row-best { opacity: 0.7; }
+.cm-row-best .cm-value { color: var(--green); opacity: 1; }
+.cm-label {
+  font-weight: 600;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  min-width: 48px;
+}
+.cm-detail { color: var(--text-muted); flex: 1; font-size: 11px; }
+.cm-value { font-family: 'JetBrains Mono', monospace; white-space: nowrap; }
+.cm-delta {
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-sec);
+}
+.cm-delta strong { color: var(--green); }
+
 /* Accuracy view */
 .accuracy-view { display: flex; flex-direction: column; gap: 16px; }
 .stat-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
@@ -3327,8 +3519,114 @@ select:focus {
 .enr-sp { background: color-mix(in srgb, var(--accent) 20%, transparent); color: var(--accent); }
 .pitch-enrichment { display: flex; gap: 2px; justify-content: center; margin-top: 2px; min-height: 16px; }
 
+/* Manual Transfers */
+.manual-transfers-section {
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px;
+  margin-bottom: 20px;
+}
+.manual-transfers-header {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 4px;
+}
+.manual-transfers-header h3 { margin: 0; font-size: 0.95rem; }
+.manual-transfers-actions { display: flex; gap: 8px; }
+.manual-transfers-hint {
+  font-size: 0.78rem; color: var(--text-secondary); margin: 0 0 12px;
+}
+.btn-sm {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 5px 12px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--card-bg); color: var(--text); font-size: 0.8rem;
+  cursor: pointer; transition: all 0.15s;
+}
+.btn-sm:hover { border-color: var(--accent); }
+.btn-primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+.btn-primary:hover { opacity: 0.9; }
+.btn-danger { color: var(--red); border-color: var(--red); }
+.btn-danger:hover { background: color-mix(in srgb, var(--red) 10%, transparent); }
+
+.manual-transfers-list {
+  display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px;
+}
+.manual-transfer-item {
+  display: flex; align-items: center; gap: 8px;
+  padding: 8px 12px; border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 20%, transparent);
+  font-size: 0.85rem;
+}
+.mt-out { color: var(--red); font-weight: 600; }
+.mt-in { color: var(--green); font-weight: 600; }
+.mt-remove {
+  margin-left: auto; background: none; border: none; color: var(--text-secondary);
+  cursor: pointer; padding: 2px; border-radius: 4px; display: flex;
+}
+.mt-remove:hover { color: var(--red); background: color-mix(in srgb, var(--red) 10%, transparent); }
+
+.manual-transfer-form {
+  display: flex; flex-direction: column; gap: 16px;
+  padding: 12px; background: var(--bg); border-radius: 8px; border: 1px solid var(--border);
+}
+.mt-step label { display: block; font-size: 0.8rem; font-weight: 600; color: var(--text-secondary); margin-bottom: 8px; }
+.mt-squad-grid {
+  display: flex; flex-wrap: wrap; gap: 6px;
+}
+.mt-player-chip {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 5px 10px; border-radius: 6px;
+  background: var(--card-bg); border: 1px solid var(--border);
+  font-size: 0.8rem; cursor: pointer; transition: all 0.15s;
+  color: var(--text);
+}
+.mt-player-chip:hover { border-color: var(--accent); }
+.mt-player-chip.selected { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 15%, transparent); font-weight: 600; }
+.mt-chip-meta { font-size: 0.7rem; color: var(--text-secondary); }
+.pos-dot {
+  width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0;
+}
+.pos-dot.pos-GK { background: #d4a017; }
+.pos-dot.pos-DEF { background: #16a34a; }
+.pos-dot.pos-MID { background: #2563eb; }
+.pos-dot.pos-FWD { background: #dc2626; }
+
+.mt-search-box {
+  display: flex; align-items: center; gap: 8px;
+  padding: 8px 12px; border-radius: 8px;
+  background: var(--card-bg); border: 1px solid var(--border);
+}
+.mt-search-box input {
+  flex: 1; border: none; background: transparent; color: var(--text);
+  font-size: 0.85rem; outline: none;
+}
+.mt-spinner {
+  width: 14px; height: 14px; border: 2px solid var(--border); border-top-color: var(--accent);
+  border-radius: 50%; animation: spin 0.6s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+
+.mt-search-results {
+  display: flex; flex-direction: column; gap: 2px;
+  max-height: 280px; overflow-y: auto;
+  margin-top: 6px; border-radius: 8px; border: 1px solid var(--border);
+}
+.mt-search-result {
+  display: flex; align-items: center; gap: 8px;
+  padding: 8px 12px; background: var(--card-bg); border: none;
+  font-size: 0.84rem; cursor: pointer; color: var(--text);
+  text-align: left; transition: background 0.1s;
+}
+.mt-search-result:hover { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.mt-search-result:not(:last-child) { border-bottom: 1px solid var(--border); }
+.mt-result-name { font-weight: 600; }
+.mt-result-meta { margin-left: auto; font-size: 0.75rem; color: var(--text-secondary); }
+
 @media (max-width: 768px) {
   .stat-row { grid-template-columns: repeat(2, 1fr); }
   .accuracy-grid { grid-template-columns: 1fr; }
   .price-watch-grid { grid-template-columns: 1fr; }
+  .manual-transfers-header { flex-direction: column; align-items: flex-start; }
+  .mt-squad-grid { gap: 4px; }
+  .mt-player-chip { font-size: 0.75rem; padding: 4px 8px; }
 }

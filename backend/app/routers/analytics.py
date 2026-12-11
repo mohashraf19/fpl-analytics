@@ -7,28 +7,62 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from fastapi import APIRouter, Depends, Query
+from typing import Optional
+from fastapi import APIRouter, Depends, Query, Body
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.db import get_db
-from app.models import Player, Team, Fixture, PlayerFixture, Event
-from app.services.fpl_client import get_manager_picks, get_manager_info, get_manager_history, get_live_gw_data, get_livefpl_eo, get_bootstrap
+from app.models import Player, Team, Fixture, PlayerFixture, Event, ManualTransfer as ManualTransferModel
+from app.services.fpl_client import get_manager_picks, get_manager_info, get_manager_history, get_manager_transfers, get_live_gw_data, get_livefpl_eo, get_bootstrap
 from analysis.component_models import (
-    build_feature_rows, build_next_gw_features, _blend_xp,
-    train_live_models, predict_xp_with_models,
+    build_feature_rows, build_next_gw_features,
+    train_live_models, predict_xp_with_models, walk_forward_xp,
     _extract_X, CS_FEATURES, GOALS_FEATURES,
+)
+from analysis.evaluate import (
+    build_baseline_lookup, compare, POPULATIONS as EVAL_POPULATIONS,
 )
 from analysis.scoring_rules import compute_expected_points
 from analysis.derived_signals import compute_form_vs_luck, compute_risers, compute_team_momentum
-from analysis.optimiser import optimise_squad
+from analysis.optimiser import (
+    optimise_squad, optimise_squad_horizon, optimise_transfers,
+    plan_wildcard, build_horizon_xp,
+    TRANSFER_HORIZON, WILDCARD_HORIZON, FREE_HIT_HORIZON,
+)
 from analysis.fixture_difficulty import compute_fdr, get_team_rankings
-from analysis.captaincy import predict_haul_for_next_gw, _captain_value
+from analysis.captaincy import _captain_value
 
 router = APIRouter(prefix="/api/analytics")
 
 POS_NAMES = {1: "GK", 2: "DEF", 3: "MID", 4: "FWD"}
 HIT_COST = 4
+
+
+def _prob_beats(mu_a: float, sd_a: float, mu_b: float, sd_b: float) -> float:
+    """P(A outscores B) for two independent returns, normal approximation.
+
+    Uses the per-player mean and std from the points distribution. The exact
+    pmf would be better, but over a single fixture the normal approx is plenty
+    for a confidence read ("how sure is this the right pick") and avoids passing
+    full pmfs around. Returns 0.5 when both are degenerate."""
+    var = sd_a ** 2 + sd_b ** 2
+    if var <= 1e-9:
+        return 1.0 if mu_a > mu_b else (0.0 if mu_a < mu_b else 0.5)
+    z = (mu_a - mu_b) / math.sqrt(var)
+    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+
+
+def _confidence_label(p: float) -> str:
+    """Human read on a head-to-head probability."""
+    if p >= 0.80:
+        return "strong"
+    if p >= 0.65:
+        return "clear"
+    if p >= 0.55:
+        return "lean"
+    return "coin-flip"
+
 
 
 def _build_transfer_package(
@@ -134,6 +168,115 @@ TEAM_COLORS = {
 
 _cached_models: dict | None = None
 _cached_models_gw: int | None = None
+_cached_accuracy: dict | None = None
+_cached_accuracy_gw: int | None = None
+_cached_horizon: dict[int, dict] = {}  # {horizon_len: horizon_data}
+_cached_horizon_gw: int | None = None
+# build_feature_rows is ~15s on the 8k-row set; _compute_all_xp another ~3s.
+# Both are deterministic given (models, db) for a GW, yet were recomputed on
+# every analytics request on a single sync worker — the source of the stalls.
+_cached_feature_rows: list | None = None
+_cached_feature_rows_gw: int | None = None
+_cached_all_xp: tuple | None = None
+_cached_all_xp_gw: int | None = None
+
+
+def _current_finished_gw(db: Session) -> int:
+    from app.models import Event
+    row = (
+        db.query(Event.id)
+        .filter(Event.finished == True, Event.data_checked == True)
+        .order_by(Event.id.desc())
+        .first()
+    )
+    return row[0] if row else 0
+
+
+def _availability_fingerprint(db: Session) -> int:
+    """Hash of every player's live availability (status + chance_of_playing).
+
+    The next-GW xP reads these live (availability_factor), and the 10-min
+    auto-sync refreshes them without a GW change. Keying the xP cache on this
+    fingerprint means a flagged/ruled-out player invalidates the cache on the
+    next sync — so mid-week injury news still moves projections — while an
+    unchanged squad keeps serving from cache. One cheap ~700-row query."""
+    rows = db.query(
+        Player.id, Player.status, Player.chance_of_playing_next_round
+    ).all()
+    return hash(tuple(rows))
+
+
+def _get_cached_feature_rows(db: Session) -> list:
+    """Cache build_feature_rows per GW — the ~15s cost was paid per request."""
+    global _cached_feature_rows, _cached_feature_rows_gw
+    gw = _current_finished_gw(db)
+    if _cached_feature_rows is not None and _cached_feature_rows_gw == gw:
+        return _cached_feature_rows
+    _cached_feature_rows = build_feature_rows(db)
+    _cached_feature_rows_gw = gw
+    return _cached_feature_rows
+
+
+async def _get_current_squad(manager_id: int, db: Session = None) -> tuple[dict, list[dict]]:
+    """Get the manager's actual current squad for the upcoming GW.
+
+    Takes the is_current GW picks as the base. If Free Hit was active,
+    reverts to the pre-FH squad. Then applies any API transfers for future
+    GWs plus any manual transfers stored in the DB.
+
+    Returns (manager_info, picks_list).
+    """
+    info = await get_manager_info(manager_id)
+    bootstrap = await get_bootstrap()
+    events = bootstrap.get("events", [])
+
+    current_ev = next((e for e in events if e["is_current"]), None)
+    picks_gw = current_ev["id"] if current_ev else info.get("current_event", 1)
+    picks_data = await get_manager_picks(manager_id, picks_gw)
+
+    # If Free Hit was active, the squad reverts — use the GW before it
+    if picks_data.get("active_chip") == "freehit" and picks_gw > 1:
+        picks_data = await get_manager_picks(manager_id, picks_gw - 1)
+
+    base_picks = picks_data["picks"]
+
+    # Apply any transfers made for GWs after the base picks
+    transfers = await get_manager_transfers(manager_id)
+    pending = [t for t in transfers if t["event"] > picks_gw]
+
+    # Combine API transfers + manual transfers from DB
+    manual = []
+    if db:
+        rows = db.query(ManualTransferModel).filter(ManualTransferModel.manager_id == manager_id).all()
+        manual = [{"element_out": r.out_player_id, "element_in": r.in_player_id} for r in rows]
+    all_pending = pending + manual
+
+    if not all_pending:
+        return info, base_picks
+
+    squad = {p["element"] for p in base_picks}
+    for t in all_pending:
+        squad.discard(t["element_out"])
+        squad.add(t["element_in"])
+
+    # Rebuild picks list — keep position/captain from base where possible
+    picks = []
+    for p in base_picks:
+        if p["element"] in squad:
+            picks.append(p)
+            squad.discard(p["element"])
+    pos = len(picks) + 1
+    for pid in squad:
+        picks.append({
+            "element": pid,
+            "position": pos,
+            "is_captain": False,
+            "is_vice_captain": False,
+            "multiplier": 1 if pos <= 11 else 0,
+        })
+        pos += 1
+
+    return info, picks
 
 
 async def _fetch_eo(db: Session) -> tuple[int, dict[int, float]]:
@@ -157,9 +300,22 @@ async def _fetch_eo(db: Session) -> tuple[int, dict[int, float]]:
     return latest_gw[0] + 1, {}
 
 
+# Bump when training logic / features change, to invalidate the on-disk models.
+MODEL_VERSION = 10  # v10: position-aware served xP (MID/FWD unblended dist mean, GK/DEF keep blend) — _blend_xp dragged attackers toward the baseline
+_MODELS_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "data", "models")
+
+
+def _models_cache_path(gw: int) -> str:
+    return os.path.join(_MODELS_DIR, f"models_v{MODEL_VERSION}_gw{gw}.pkl")
+
+
 def _get_live_models(db: Session) -> dict:
-    """Train models once per GW, cache in-process."""
+    """Train models once per GW. Cache in-process AND on disk, so a server
+    restart (frequent with --reload) doesn't re-pay the ~2-3 min training on the
+    historical-pooled 88k-row set. Training runs only when the GW advances or a
+    sync invalidates the cache."""
     global _cached_models, _cached_models_gw
+    import pickle
     from app.models import Event
     latest_gw = (
         db.query(Event.id)
@@ -172,32 +328,87 @@ def _get_live_models(db: Session) -> dict:
     if _cached_models is not None and _cached_models_gw == current_gw:
         return _cached_models
 
+    # Disk cache (survives restarts)
+    path = _models_cache_path(current_gw)
+    if os.path.exists(path):
+        try:
+            with open(path, "rb") as f:
+                _cached_models = pickle.load(f)
+            _cached_models_gw = current_gw
+            return _cached_models
+        except Exception:
+            pass  # fall through to retrain
+
     _cached_models = train_live_models(db)
     _cached_models_gw = current_gw
+    try:
+        os.makedirs(_MODELS_DIR, exist_ok=True)
+        with open(path, "wb") as f:
+            pickle.dump(_cached_models, f)
+    except Exception:
+        pass
     return _cached_models
+
+
+def _get_cached_horizon(db: Session, horizon: int) -> dict:
+    """Cache horizon xP keyed on (GW, availability). build_horizon_xp scores
+    with live status/chance_of_playing, so GW-only keying would freeze injury
+    news here too — invalidate when availability changes (e.g. a sync)."""
+    global _cached_horizon, _cached_horizon_gw
+    key = (_current_finished_gw(db), _availability_fingerprint(db))
+
+    if _cached_horizon_gw == key and horizon in _cached_horizon:
+        return _cached_horizon[horizon]
+
+    # Key changed — clear all cached horizons
+    if _cached_horizon_gw != key:
+        _cached_horizon = {}
+        _cached_horizon_gw = key
+
+    # Pass cached models to avoid re-training
+    models = _get_live_models(db)
+    result = build_horizon_xp(db, horizon=horizon, models=models)
+    _cached_horizon[horizon] = result
+    return result
 
 
 def _compute_all_xp(db: Session) -> tuple[list[dict], dict[int, float], dict[int, dict]]:
     """Build next-GW feature rows, score with trained models.
-    Returns (rows, {player_id: xp}, {player_id: breakdown})."""
+    Returns (rows, {player_id: xp}, {player_id: breakdown}).
+
+    Memoized per GW: every analytics endpoint calls this, and it was being
+    recomputed (~3s, plus a 15s fallback) on each request against one sync
+    worker. Invalidated by _invalidate_model_cache on sync."""
+    global _cached_all_xp, _cached_all_xp_gw
+    # Key on availability too: next-GW xP reads live status/chance_of_playing,
+    # which sync refreshes between GWs. GW-only keying froze injury news.
+    key = (_current_finished_gw(db), _availability_fingerprint(db))
+    if _cached_all_xp is not None and _cached_all_xp_gw == key:
+        return _cached_all_xp
+
     models = _get_live_models(db)
     next_rows = build_next_gw_features(db)
 
     if next_rows and models:
         player_xps, breakdowns = predict_xp_with_models(models, next_rows)
-        return next_rows, player_xps, breakdowns
+        result = (next_rows, player_xps, breakdowns)
+    else:
+        # Fallback: use last completed GW
+        rows = _get_cached_feature_rows(db)
+        if not rows:
+            result = ([], {}, {})
+        else:
+            max_gw = max(r["event"] for r in rows)
+            latest = [r for r in rows if r["event"] == max_gw]
+            if models:
+                player_xps, breakdowns = predict_xp_with_models(models, latest)
+                result = (latest, player_xps, breakdowns)
+            else:
+                result = (latest, {}, {})
 
-    # Fallback: use last completed GW
-    rows = build_feature_rows(db)
-    if not rows:
-        return [], {}, {}
-    max_gw = max(r["event"] for r in rows)
-    latest = [r for r in rows if r["event"] == max_gw]
-    if models:
-        player_xps, breakdowns = predict_xp_with_models(models, latest)
-        return latest, player_xps, breakdowns
-
-    return latest, {}, {}
+    _cached_all_xp = result
+    _cached_all_xp_gw = key
+    return result
 
 
 class PlayerXP(BaseModel):
@@ -612,11 +823,107 @@ def get_team_rankings_endpoint(db: Session = Depends(get_db)):
 
 
 @router.get("/optimal-squad")
-def get_optimal_squad(db: Session = Depends(get_db)):
-    _, player_xps, _ = _compute_all_xp(db)
-    if not player_xps:
-        return {"status": "No data", "squad": []}
-    return optimise_squad(player_xps, db)
+def get_optimal_squad(
+    db: Session = Depends(get_db),
+    horizon: int = Query(1, ge=1, le=10, description="GWs to plan ahead"),
+):
+    """Optimal 15-man squad. horizon=1 (default) uses next-GW xP only.
+    horizon>1 uses discounted multi-GW xP (better for wildcard planning)."""
+    if horizon <= 1:
+        _, player_xps, _ = _compute_all_xp(db)
+        if not player_xps:
+            return {"status": "No data", "squad": []}
+        return optimise_squad(player_xps, db)
+    else:
+        horizon_data = _get_cached_horizon(db, horizon)
+        if not horizon_data["total"]:
+            return {"status": "No data", "squad": []}
+        return optimise_squad_horizon(horizon_data, db, mode="wildcard")
+
+
+@router.get("/transfer-plan")
+async def get_transfer_plan(
+    manager_id: int = Query(..., description="FPL manager ID"),
+    horizon: int = Query(TRANSFER_HORIZON, ge=1, le=10),
+    max_transfers: int = Query(5, ge=1, le=10),
+    db: Session = Depends(get_db),
+):
+    """Recommend transfers from current squad, optimised over the horizon.
+    Accounts for hit cost — only suggests hits when horizon xP gain exceeds -4."""
+    try:
+        info, picks = await _get_current_squad(manager_id, db)
+    except Exception as e:
+        return {"error": f"Could not fetch squad: {e}"}
+
+    squad_ids = [pick["element"] for pick in picks]
+    # FPL API: last_deadline_bank is in tenths of a million
+    bank = info.get("last_deadline_bank", 0)
+    # Free transfers: not directly in /entry/, but history has event_transfers.
+    # Default to 1; the user can override via query param if needed.
+    free_transfers_param = 1
+    try:
+        from app.services.fpl_client import get_manager_history
+        history = await get_manager_history(manager_id)
+        current = history.get("current", [])
+        if current:
+            last_gw = current[-1]
+            # If they made 0 transfers last GW, they banked one (max 5 since 2024-25)
+            made = last_gw.get("event_transfers", 0)
+            # Rough heuristic: 1 base + banked (capped at 5)
+            free_transfers_param = min(5, max(1, 2 - made))
+    except Exception:
+        pass
+
+    horizon_data = _get_cached_horizon(db, horizon)
+    if not horizon_data["total"]:
+        return {"error": "No xP data — sync first"}
+
+    result = optimise_transfers(
+        current_squad=squad_ids,
+        horizon_data=horizon_data,
+        db=db,
+        bank=bank,
+        free_transfers=free_transfers_param,
+        max_transfers=max_transfers,
+    )
+
+    # Enrich with player names for the squad summary
+    players_db = {p.id: p for p in db.query(Player).all()}
+    teams_map = {t.id: t.short_name for t in db.query(Team).all()}
+
+    result["bank"] = bank
+    result["manager_id"] = manager_id
+    return result
+
+
+@router.get("/wildcard-plan")
+async def get_wildcard_plan(
+    manager_id: int = Query(..., description="FPL manager ID"),
+    db: Session = Depends(get_db),
+):
+    """Plan a wildcard: show optimal squad, who to keep/sell/buy,
+    and whether the WC is worth playing now."""
+    try:
+        info, picks = await _get_current_squad(manager_id, db)
+    except Exception as e:
+        return {"error": f"Could not fetch squad: {e}"}
+
+    squad_ids = [pick["element"] for pick in picks]
+    # WC budget = squad sale value + bank (last_deadline values, in tenths)
+    budget = info.get("last_deadline_value", 1000) + info.get("last_deadline_bank", 0)
+
+    horizon_data = _get_cached_horizon(db, WILDCARD_HORIZON)
+    if not horizon_data["total"]:
+        return {"error": "No xP data — sync first"}
+
+    result = plan_wildcard(
+        current_squad=squad_ids,
+        horizon_data=horizon_data,
+        db=db,
+        budget=budget,
+    )
+    result["manager_id"] = manager_id
+    return result
 
 
 @router.get("/captaincy")
@@ -624,21 +931,17 @@ def get_captaincy_picks(
     db: Session = Depends(get_db),
     top_n: int = Query(20, ge=1, le=100),
 ):
-    """Captain picks ranked by captain value = 2*xP + haul_bonus * P(haul)."""
-    next_rows, player_xps, _ = _compute_all_xp(db)
+    """Captain picks ranked by captain value = 2*xP + haul_bonus * P(haul) + ceiling upside."""
+    next_rows, player_xps, breakdowns = _compute_all_xp(db)
     if not next_rows:
         return []
 
-    historical = build_feature_rows(db)
-    if not historical:
-        return []
-
-    haul_preds = predict_haul_for_next_gw(next_rows, historical, db)
-    haul_map = {}
-    for hp in haul_preds:
-        pid = hp["player_id"]
-        haul_map[pid] = max(haul_map.get(pid, 0), hp["p_haul"])
-
+    # P(haul) is the native distributional probability from compute_points_distribution
+    # (attached to each breakdown as "p_haul"), not a separately-trained classifier.
+    # The old GradientBoosting haul classifier was retired: an A/B showed it picked
+    # the identical captain every GW (2*xP + ceiling dominate the ranking), and the
+    # distributional p_haul is calibrated + monotonic — one native P(haul) instead of
+    # two divergent definitions.
     players = {p.id: p for p in db.query(Player).all()}
     teams = {t.id: t.short_name for t in db.query(Team).all()}
 
@@ -647,19 +950,25 @@ def get_captaincy_picks(
         p = players.get(pid)
         if not p:
             continue
-        p_haul = haul_map.get(pid, 0.0)
+        p_haul = breakdowns.get(pid, {}).get("p_haul", 0.0)
         ownership = float(p.selected_by_percent or 0)
         captain_xp = 2 * xp
 
         player_rows = [r for r in next_rows if r["player_id"] == pid]
         goal_threat = max((r.get("xg_per90", 0) + r.get("goals_per90", 0) for r in player_rows), default=0.0)
+        ceiling = breakdowns.get(pid, {}).get("ceiling", xp)
         captain_value = _captain_value(xp, p_haul, ownership,
-                                       element_type=p.element_type, goal_threat=goal_threat)
+                                       element_type=p.element_type, goal_threat=goal_threat,
+                                       ceiling=ceiling)
         opp = player_rows[0].get("opponent", "") if player_rows else ""
         is_home = player_rows[0].get("is_home", 0) > 0.5 if player_rows else False
 
         diff_val = xp * (1 - ownership / 100)
         captain_diff = captain_xp * (1 - ownership / 100)
+
+        bd = breakdowns.get(pid, {})
+        floor = bd.get("floor", xp)
+        std = bd.get("pred_std", 0.0)
 
         results.append({
             "player_id": pid,
@@ -675,10 +984,37 @@ def get_captaincy_picks(
             "captain_diff": round(captain_diff, 2),
             "opponent": opp,
             "is_home": is_home,
+            # Distributional range — the upside/downside behind the pick
+            "ceiling": round(ceiling, 1),
+            "floor": round(floor, 1),
+            "std": round(std, 2),
+            "_xp": xp, "_std": std,  # internal, for head-to-head confidence
         })
 
     results.sort(key=lambda r: r["captain_value"], reverse=True)
-    return results[:top_n]
+    out = results[:top_n]
+
+    # Decision confidence: captaincy is one decision — who to armband. The useful
+    # read is the top pick vs the runner-up ("captain X, 68% chance he outscores
+    # your next option"). Lower rows are ranked by captain_value (ceiling/haul
+    # weighted), so a raw-points head-to-head there contradicts the order and only
+    # confuses — so confidence is surfaced on the top pick alone.
+    if len(out) >= 2:
+        top, nxt = out[0], out[1]
+        p_beat = _prob_beats(top["_xp"], top["_std"], nxt["_xp"], nxt["_std"])
+        top["confidence_vs_next"] = round(p_beat, 3)
+        top["beats_next_name"] = nxt["web_name"]
+        if p_beat < 0.5:
+            # Ranked #1 on ceiling/P(haul) despite a lower mean than the runner-up.
+            # Don't show a sub-50% number that contradicts the recommendation —
+            # name it for what it is: a higher-variance swing for the armband.
+            top["confidence_label"] = "upside pick"
+        else:
+            top["confidence_label"] = _confidence_label(p_beat)
+    for r in out:
+        for k in ("_xp", "_std"):
+            r.pop(k, None)
+    return out
 
 
 @router.get("/manager-info/{manager_id}")
@@ -700,24 +1036,24 @@ async def get_manager_profile(manager_id: int):
 
 @router.get("/my-team/{manager_id}")
 async def get_my_team(manager_id: int, db: Session = Depends(get_db)):
-    """Fetch a manager's current team from FPL API, enrich with our xP data."""
-    max_gw = (
-        db.query(Event.id)
-        .filter(Event.finished == True, Event.data_checked == True)
-        .order_by(Event.id.desc())
-        .first()
-    )
-    if not max_gw:
-        return {"error": "No finished gameweeks"}
-    current_gw = max_gw[0]
-
+    """Show the manager's squad from the last finished GW (what they actually fielded)."""
     try:
         info = await get_manager_info(manager_id)
-        picks_data = await get_manager_picks(manager_id, current_gw)
+        bootstrap = await get_bootstrap()
+        events = bootstrap.get("events", [])
+        current_ev = next((e for e in events if e["is_current"]), None)
+        if current_ev and current_ev["finished"]:
+            last_gw = current_ev["id"]
+        elif current_ev:
+            last_gw = current_ev["id"]
+        else:
+            last_gw = info.get("current_event", 1)
+        picks_data = await get_manager_picks(manager_id, last_gw)
+        picks = picks_data["picks"]
     except Exception as e:
         return {"error": f"Could not fetch team: {e}"}
 
-    picks = picks_data["picks"]
+    current_gw = last_gw
     players_db = {p.id: p for p in db.query(Player).all()}
     teams_map = {t.id: t.short_name for t in db.query(Team).all()}
 
@@ -763,12 +1099,15 @@ async def get_my_team(manager_id: int, db: Session = Depends(get_db)):
     total_value = sum(s["cost"] for s in squad)
     starting_xp = sum(s["xp"] * s["multiplier"] for s in squad if s["starting"])
 
+    active_chip = picks_data.get("active_chip")
+
     return {
         "manager_name": f"{info.get('player_first_name', '')} {info.get('player_last_name', '')}".strip(),
         "team_name": info.get("name", ""),
         "overall_rank": info.get("summary_overall_rank"),
         "overall_points": info.get("summary_overall_points"),
         "gameweek": current_gw,
+        "active_chip": active_chip,
         "bank": info.get("last_deadline_bank", 0),
         "total_value": total_value,
         "starting_xp": round(starting_xp, 2),
@@ -982,36 +1321,26 @@ async def get_pick_team(
     free_transfers: int = Query(1, ge=0, le=5),
 ):
     """Optimal starting XI from your squad, bench order, captain pick, and top transfer suggestions."""
-    last_finished = (
-        db.query(Event.id)
-        .filter(Event.finished == True, Event.data_checked == True)
-        .order_by(Event.id.desc())
-        .first()
-    )
-    if not last_finished:
-        return {"error": "No finished gameweeks"}
-    latest_done = last_finished[0]
-
-    # Determine the picks GW (last finished) and the target GW for projections.
-    # If a GW is live (deadline passed, not finished), skip to the one after it.
-    picks_gw = latest_done
-    next_gw_ev = db.query(Event).filter(Event.id == latest_done + 1).first()
-    now = datetime.now(timezone.utc)
-    if next_gw_ev and not next_gw_ev.finished and next_gw_ev.deadline_time.replace(tzinfo=timezone.utc) < now:
-        # GW is live — project for the GW after it
-        target_gw = latest_done + 2
-        is_live = True
-    else:
-        target_gw = latest_done + 1
-        is_live = False
-
     try:
-        info = await get_manager_info(manager_id)
-        picks_data = await get_manager_picks(manager_id, picks_gw)
+        info, picks = await _get_current_squad(manager_id, db)
     except Exception as e:
         return {"error": f"Could not fetch team: {e}"}
 
-    picks = picks_data["picks"]
+    bootstrap = await get_bootstrap()
+    events = bootstrap.get("events", [])
+    current_ev = next((e for e in events if e["is_current"]), None)
+    next_ev = next((e for e in events if e["is_next"]), None)
+
+    if current_ev and current_ev["finished"]:
+        target_gw = next_ev["id"] if next_ev else current_ev["id"] + 1
+        is_live = False
+    elif current_ev:
+        target_gw = (next_ev["id"] if next_ev else current_ev["id"]) + 1
+        is_live = True
+    else:
+        target_gw = 1
+        is_live = False
+
     players_db = {p.id: p for p in db.query(Player).all()}
     teams_map = {t.id: t.short_name for t in db.query(Team).all()}
     bank = info.get("last_deadline_bank", 0)
@@ -1025,7 +1354,6 @@ async def get_pick_team(
 
     # Enrichment: risk, price direction, set pieces for squad + potential transfers
     try:
-        bootstrap = await get_bootstrap()
         bootstrap_elements = bootstrap.get("elements", [])
     except Exception:
         bootstrap_elements = []
@@ -1174,30 +1502,13 @@ async def get_transfer_suggestions(
     top_n: int = Query(10, ge=1, le=50, description="Max suggestions to return"),
 ):
     """Suggest single transfers ranked by xP uplift minus hit cost."""
-    last_finished = (
-        db.query(Event.id)
-        .filter(Event.finished == True, Event.data_checked == True)
-        .order_by(Event.id.desc())
-        .first()
-    )
-    if not last_finished:
-        return {"error": "No finished gameweeks"}
-    latest_done = last_finished[0]
-
-    next_gw_ev = db.query(Event).filter(Event.id == latest_done + 1).first()
-    now = datetime.now(timezone.utc)
-    if next_gw_ev and not next_gw_ev.finished and next_gw_ev.deadline_time.replace(tzinfo=timezone.utc) < now:
-        target_gw = latest_done + 2
-    else:
-        target_gw = latest_done + 1
-
     try:
-        info = await get_manager_info(manager_id)
-        picks_data = await get_manager_picks(manager_id, latest_done)
+        info, picks = await _get_current_squad(manager_id, db)
     except Exception as e:
         return {"error": f"Could not fetch team: {e}"}
 
-    picks = picks_data["picks"]
+    picks_gw = info.get("current_event", 1)
+    target_gw = picks_gw + 1
     squad_ids = {pick["element"] for pick in picks}
     players_db = {p.id: p for p in db.query(Player).all()}
     teams_map = {t.id: t.short_name for t in db.query(Team).all()}
@@ -1325,30 +1636,14 @@ async def get_transfer_planner(
     top_n: int = Query(15, ge=1, le=50),
 ):
     """Multi-GW transfer planner: ranks transfers by cumulative xP uplift over horizon."""
-    last_finished = (
-        db.query(Event.id)
-        .filter(Event.finished == True, Event.data_checked == True)
-        .order_by(Event.id.desc())
-        .first()
-    )
-    if not last_finished:
-        return {"error": "No finished gameweeks"}
-    latest_done = last_finished[0]
-
-    next_gw_ev = db.query(Event).filter(Event.id == latest_done + 1).first()
-    now = datetime.now(timezone.utc)
-    if next_gw_ev and not next_gw_ev.finished and next_gw_ev.deadline_time.replace(tzinfo=timezone.utc) < now:
-        target_gw = latest_done + 2
-    else:
-        target_gw = latest_done + 1
-
     try:
-        info = await get_manager_info(manager_id)
-        picks_data = await get_manager_picks(manager_id, latest_done)
+        info, picks = await _get_current_squad(manager_id, db)
     except Exception as e:
-        return {"error": f"Could not fetch team: {e}"}
+        return {"error": f"Could not fetch manager info: {e}"}
 
-    picks = picks_data["picks"]
+    picks_gw = info.get("current_event", 1)
+    target_gw = picks_gw + 1
+
     squad_ids = {pick["element"] for pick in picks}
     players_db = {p.id: p for p in db.query(Player).all()}
     teams_map = {t.id: t.short_name for t in db.query(Team).all()}
@@ -1480,6 +1775,162 @@ WC1_DEADLINE = 19
 SQUAD_CHIP_HORIZON = 5  # TC/BB only compare within 5 GWs (squad changes via transfers)
 LATE_SEASON_GW = 35  # stop waiting for DGWs after this
 
+CHIP_EXPLAINERS = {
+    "triple_captain": {
+        "what": "Your captain scores triple points instead of double for one gameweek.",
+        "when_best": "On a DGW where your captain plays twice — that's 6 fixtures worth of captaincy instead of 3. A DGW captain with 8 xP effectively becomes 24 instead of 16.",
+        "common_mistake": "Playing TC on a SGW 'because Haaland is in form'. The ceiling is much lower — a 10-point SGW haul triples to 30, but a 10-point DGW haul triples to 30 from each game.",
+        "edge_case": "If no DGWs are left and it's late season, play it on your highest-xP captain rather than waste it.",
+    },
+    "bench_boost": {
+        "what": "All 15 players in your squad score points, not just your starting XI.",
+        "when_best": "On a DGW when your bench players are also doubling. The value comes from bench depth — 4 bench players with DGWs can add 15-25 extra points.",
+        "common_mistake": "Playing BB on a week with a strong XI but weak bench. If your bench averages 2 pts each, BB is only worth ~8 points. Wait until you can get 4+ xP per bench slot.",
+        "edge_case": "WC → BB is the classic combo: wildcard to build a 15-man DGW squad, then BB to score all 15.",
+    },
+    "free_hit": {
+        "what": "Pick any squad for one gameweek, then your old squad returns. No transfer cost.",
+        "when_best": "On a BGW when many of your players don't have a fixture, or a heavy DGW to stack doublers. FH builds its own squad, so your current team doesn't matter.",
+        "common_mistake": "Using FH on a normal GW just to chase a 'perfect team'. The uplift is small when most of your players already play. Save it for when 3+ of your players blank.",
+        "edge_case": "If no BGWs materialise, a loaded DGW is the next best use — FH lets you pick 15 doublers without worrying about long-term squad balance.",
+    },
+    "wildcard": {
+        "what": "Unlimited free transfers for one gameweek. Your squad permanently changes.",
+        "when_best": "When your squad needs 5+ transfers to be optimal — the kind of overhaul that would cost 16+ points in hits. Best timed before a DGW run to set up for BB/TC.",
+        "common_mistake": "Wildcarding after 2 bad weeks. If you only need 2-3 changes, use free transfers + a hit. WC is for structural rebuilds, not reactive tweaks.",
+        "edge_case": "WC is an enabler, not a scorer. Its value is measured by what it sets up for other chips (BB, TC) over the following weeks.",
+    },
+}
+
+
+def _chip_necessity(chip: str, verdict: str, best_gw: dict | None, next_gw: dict | None,
+                    has_dgw: bool, has_bgw: bool, is_late: bool, start_gw: int,
+                    schedule: list) -> int:
+    """0-100 necessity score: how urgent is playing this chip NOW vs waiting."""
+    if verdict == "play":
+        base = 70
+        if chip == "triple_captain" and next_gw and next_gw.get("has_dgw"):
+            base += 20
+        elif chip == "bench_boost" and next_gw and next_gw.get("bench_dgw", 0) >= 3:
+            base += 20
+        elif chip == "free_hit" and next_gw and next_gw.get("squad_blanks", 0) >= 4:
+            base += 25
+        if is_late:
+            base += 10
+        return min(base, 100)
+    elif verdict == "wait":
+        base = 35
+        if best_gw:
+            gws_away = best_gw.get("event", start_gw) - start_gw
+            if gws_away <= 2:
+                base += 15
+        return min(base, 60)
+    else:  # hold
+        base = 10
+        if is_late:
+            base += 20
+        if not has_dgw and not has_bgw:
+            base += 5
+        return min(base, 35)
+
+
+def _chip_decision_factors(chip: str, verdict: str, has_dgw: bool, has_bgw: bool,
+                           is_late: bool, next_gw: dict | None, best_gw: dict | None) -> list[dict]:
+    """Return the decision chain as [{check, result, passed}] for the flowchart."""
+    factors = []
+    if chip == "triple_captain":
+        factors.append({"check": "Are DGWs scheduled?", "result": "Yes" if has_dgw else "No", "passed": has_dgw})
+        if has_dgw:
+            is_dgw_now = next_gw and next_gw.get("is_dgw_week")
+            factors.append({"check": "Is this week a DGW?", "result": "Yes" if is_dgw_now else "No", "passed": bool(is_dgw_now)})
+            if is_dgw_now:
+                cap_dgw = next_gw and next_gw.get("has_dgw")
+                factors.append({"check": "Does your captain double?", "result": "Yes" if cap_dgw else "No", "passed": bool(cap_dgw)})
+        else:
+            factors.append({"check": "Is it late season (GW35+)?", "result": "Yes" if is_late else "No", "passed": is_late})
+    elif chip == "bench_boost":
+        factors.append({"check": "Are DGWs scheduled?", "result": "Yes" if has_dgw else "No", "passed": has_dgw})
+        if has_dgw:
+            is_dgw_now = next_gw and next_gw.get("is_dgw_week")
+            factors.append({"check": "Is this week a DGW?", "result": "Yes" if is_dgw_now else "No", "passed": bool(is_dgw_now)})
+            if is_dgw_now:
+                bench_dgw = next_gw.get("bench_dgw", 0) if next_gw else 0
+                factors.append({"check": "Are 2+ bench players doubling?", "result": f"{bench_dgw} doubling", "passed": bench_dgw >= 2})
+        else:
+            factors.append({"check": "Is it late season (GW35+)?", "result": "Yes" if is_late else "No", "passed": is_late})
+    elif chip == "free_hit":
+        factors.append({"check": "Are BGWs scheduled?", "result": "Yes" if has_bgw else "No", "passed": has_bgw})
+        if has_bgw:
+            is_bgw_now = next_gw and next_gw.get("is_bgw_week")
+            factors.append({"check": "Is this week a BGW?", "result": "Yes" if is_bgw_now else "No", "passed": bool(is_bgw_now)})
+            if is_bgw_now:
+                blanks = next_gw.get("squad_blanks", 0) if next_gw else 0
+                factors.append({"check": "Do 3+ of your players blank?", "result": f"{blanks} blanking", "passed": blanks >= 3})
+        elif has_dgw:
+            factors.append({"check": "Are DGWs scheduled instead?", "result": "Yes", "passed": True})
+        else:
+            factors.append({"check": "Is it late season (GW35+)?", "result": "Yes" if is_late else "No", "passed": is_late})
+    return factors
+
+
+def _chip_math(chip: str, next_gw: dict | None, best_gw: dict | None) -> dict | None:
+    """Structured xP comparison for the 'show the math' section."""
+    if not next_gw and not best_gw:
+        return None
+    m = {"this_week": {}, "best_week": {}}
+    if chip == "triple_captain":
+        if next_gw:
+            cap = next_gw.get("captain", {})
+            m["this_week"] = {
+                "gw": next_gw["event"],
+                "captain": cap.get("name", "?"),
+                "captain_xp": cap.get("xp", 0),
+                "tc_value": round(cap.get("xp", 0), 2),
+                "has_dgw": next_gw.get("has_dgw", False),
+            }
+        if best_gw and best_gw.get("event") != (next_gw or {}).get("event"):
+            cap = best_gw.get("captain", {})
+            m["best_week"] = {
+                "gw": best_gw["event"],
+                "captain": cap.get("name", "?"),
+                "captain_xp": cap.get("xp", 0),
+                "tc_value": round(cap.get("xp", 0), 2),
+                "has_dgw": best_gw.get("has_dgw", False),
+            }
+    elif chip == "bench_boost":
+        if next_gw:
+            m["this_week"] = {
+                "gw": next_gw["event"],
+                "bench_xp": round(next_gw.get("value", 0), 2),
+                "total_15_xp": round(next_gw.get("total_15_xp", 0), 2),
+                "bench_dgw": next_gw.get("bench_dgw", 0),
+            }
+        if best_gw and best_gw.get("event") != (next_gw or {}).get("event"):
+            m["best_week"] = {
+                "gw": best_gw["event"],
+                "bench_xp": round(best_gw.get("value", 0), 2),
+                "total_15_xp": round(best_gw.get("total_15_xp", 0), 2),
+                "bench_dgw": best_gw.get("bench_dgw", 0),
+            }
+    elif chip == "free_hit":
+        if next_gw:
+            m["this_week"] = {
+                "gw": next_gw["event"],
+                "current_xi_xp": next_gw.get("current_xi_xp", 0),
+                "fh_xi_xp": next_gw.get("fh_xi_xp", 0),
+                "uplift": round(next_gw.get("value", 0), 2),
+                "squad_blanks": next_gw.get("squad_blanks", 0),
+            }
+        if best_gw and best_gw.get("event") != (next_gw or {}).get("event"):
+            m["best_week"] = {
+                "gw": best_gw["event"],
+                "current_xi_xp": best_gw.get("current_xi_xp", 0),
+                "fh_xi_xp": best_gw.get("fh_xi_xp", 0),
+                "uplift": round(best_gw.get("value", 0), 2),
+                "squad_blanks": best_gw.get("squad_blanks", 0),
+            }
+    return m
+
 
 def _build_squad_xi(squad_pids: list[int], gw_xps: dict[int, float], players_db: dict, teams_map: dict, fc: dict):
     """Given a 15-man squad and per-player xP, pick best XI + captain + bench."""
@@ -1584,9 +2035,8 @@ async def get_chip_strategy(
         return {"error": "Season complete"}
 
     try:
-        info = await get_manager_info(manager_id)
+        info, picks = await _get_current_squad(manager_id, db)
         history = await get_manager_history(manager_id)
-        picks_data = await get_manager_picks(manager_id, latest_done)
     except Exception as e:
         return {"error": f"Could not fetch manager data: {e}"}
 
@@ -1637,9 +2087,9 @@ async def get_chip_strategy(
             ev_xps = {}
         per_gw_xp[ev] = ev_xps
 
-    picks = picks_data["picks"]
     squad_ids = [pick["element"] for pick in picks]
     squad_set = set(squad_ids)
+    bank = info.get("last_deadline_bank", 0)
 
     # --- Fixture schedule (the map) ---
     all_fixtures = db.query(Fixture).filter(Fixture.event.in_(events_in_horizon)).all()
@@ -1778,6 +2228,10 @@ async def get_chip_strategy(
                 "verdict": verdict,
                 "reason": reason,
                 "horizon_gws": len(squad_chip_events),
+                "explainer": CHIP_EXPLAINERS["triple_captain"],
+                "necessity": _chip_necessity("triple_captain", verdict, best, next_gw_tc, has_any_dgw, has_any_bgw, is_late_season, start_gw, schedule),
+                "decision_factors": _chip_decision_factors("triple_captain", verdict, has_any_dgw, has_any_bgw, is_late_season, next_gw_tc, best),
+                "math": _chip_math("triple_captain", next_gw_tc, best),
             })
 
     # --- BENCH BOOST ---
@@ -1819,6 +2273,10 @@ async def get_chip_strategy(
                 "verdict": verdict,
                 "reason": reason,
                 "horizon_gws": len(squad_chip_events),
+                "explainer": CHIP_EXPLAINERS["bench_boost"],
+                "necessity": _chip_necessity("bench_boost", verdict, best, next_gw_bb, has_any_dgw, has_any_bgw, is_late_season, start_gw, schedule),
+                "decision_factors": _chip_decision_factors("bench_boost", verdict, has_any_dgw, has_any_bgw, is_late_season, next_gw_bb, best),
+                "math": _chip_math("bench_boost", next_gw_bb, best),
             })
 
     # --- FREE HIT ---
@@ -1882,6 +2340,10 @@ async def get_chip_strategy(
                 "verdict": verdict,
                 "reason": reason,
                 "horizon_gws": len(fh_events),
+                "explainer": CHIP_EXPLAINERS["free_hit"],
+                "necessity": _chip_necessity("free_hit", verdict, best, next_gw_fh, has_any_dgw, has_any_bgw, is_late_season, start_gw, schedule),
+                "decision_factors": _chip_decision_factors("free_hit", verdict, has_any_dgw, has_any_bgw, is_late_season, next_gw_fh, best),
+                "math": _chip_math("free_hit", next_gw_fh, best),
             })
 
     # --- WILDCARD (enabler, not scorer) ---
@@ -1892,7 +2354,27 @@ async def get_chip_strategy(
 
         enables = []
         remaining_events = [e for e in events_in_horizon if e >= start_gw]
-        wc_pids = _greedy_multi_gw_squad(per_gw_xp, remaining_events, players_db)
+
+        # Use MILP solver with horizon discounting for the optimal WC squad.
+        # Build a horizon_data dict from the per_gw_xp we already have.
+        from analysis.optimiser import HORIZON_DECAY
+        wc_horizon = {
+            "per_gw": {ev: per_gw_xp.get(ev, {}) for ev in remaining_events},
+            "total": {},
+            "events": remaining_events,
+        }
+        for i, ev in enumerate(remaining_events):
+            w = HORIZON_DECAY ** i
+            for pid, xp in per_gw_xp.get(ev, {}).items():
+                wc_horizon["total"][pid] = wc_horizon["total"].get(pid, 0) + xp * w
+        # Compute budget = squad sale value + bank
+        wc_budget = sum(players_db[pid].now_cost for pid in squad_ids if pid in players_db) + bank
+        wc_result = optimise_squad_horizon(wc_horizon, db, budget=wc_budget, mode="wildcard")
+        if wc_result.get("status") == "Optimal":
+            wc_pids = [p["player_id"] for p in wc_result["squad"]]
+        else:
+            # Fallback to greedy if MILP fails
+            wc_pids = _greedy_multi_gw_squad(per_gw_xp, remaining_events, players_db)
         wc_set = set(wc_pids)
         overlap = len(wc_set & squad_set)
         transfers_needed = 15 - overlap
@@ -2000,18 +2482,47 @@ async def get_chip_strategy(
             players_db, teams_map, gw_fc.get(events_in_horizon[0], {}),
         )
 
+        # Compute horizon xP uplift to drive necessity score
+        current_horizon_xp = sum(
+            sum(per_gw_xp.get(ev, {}).get(pid, 0) for ev in remaining_events)
+            for pid in squad_ids
+        )
+        optimal_horizon_xp = sum(
+            sum(per_gw_xp.get(ev, {}).get(pid, 0) for ev in remaining_events)
+            for pid in wc_pids
+        )
+        horizon_uplift = optimal_horizon_xp - current_horizon_xp
+        per_gw_uplift = horizon_uplift / max(len(remaining_events), 1)
+
+        # Necessity: blend transfer count with actual xP uplift
+        # A WC that changes 8 players but only gains 2 xP/GW is less urgent
+        # than one that changes 5 players and gains 5 xP/GW
         urgency = "low" if transfers_needed <= 3 else "medium" if transfers_needed <= 6 else "high"
+
+        # Base necessity from transfers needed (0-50 range)
+        transfer_score = min(transfers_needed * 7, 50)
+        # xP uplift bonus (0-40 range): +10 per xP/GW improvement
+        uplift_score = min(max(per_gw_uplift * 10, 0), 40)
+        wc_necessity = int(min(transfer_score + uplift_score, 90))
+        if is_late_season and wc_necessity >= 30:
+            wc_necessity = min(wc_necessity + 10, 95)
 
         wildcard_data = {
             "chip": wc_key, "label": available[wc_key],
             "squad_overlap": overlap,
             "transfers_needed": transfers_needed,
             "urgency": urgency,
+            "horizon_uplift": round(horizon_uplift, 1),
+            "per_gw_uplift": round(per_gw_uplift, 1),
+            "current_horizon_xp": round(current_horizon_xp, 1),
+            "optimal_horizon_xp": round(optimal_horizon_xp, 1),
             "xi": wc_xi, "bench": wc_bench, "captain": wc_cap,
             "transfers_in": transfers_in,
             "transfers_out": transfers_out,
             "enables": sorted(enables, key=lambda e: -e["uplift"]),
             "deadline": WC1_DEADLINE if wc_key == "wildcard_1" else total_gws,
+            "explainer": CHIP_EXPLAINERS["wildcard"],
+            "necessity": wc_necessity,
         }
         break
 
@@ -2055,17 +2566,22 @@ async def get_chip_strategy(
         plan.append(chip_plan)
 
     if wildcard_data:
+        per_gw_up = wildcard_data.get("per_gw_uplift", 0)
+        wc_urgent = wildcard_data["urgency"] == "high" or per_gw_up >= 3.0
         wc_plan = {
             "chip": wildcard_data["chip"],
             "label": wildcard_data["label"],
-            "verdict": "use_before" if wildcard_data["urgency"] == "high" else "hold",
-            "reason": f"{wildcard_data['transfers_needed']} transfers to optimal squad"
-                if wildcard_data["urgency"] == "high"
-                else f"Squad is {wildcard_data['squad_overlap']}/15 optimal — save WC",
-            "target": f"Before GW{wildcard_data['deadline']}" if wildcard_data["urgency"] == "high"
+            "verdict": "use_before" if wc_urgent else "hold",
+            "reason": (
+                f"{wildcard_data['transfers_needed']} transfers for +{per_gw_up:.1f} xP/GW"
+                if wc_urgent
+                else f"Squad is {wildcard_data['squad_overlap']}/15 optimal "
+                     f"(+{per_gw_up:.1f} xP/GW) — save WC"
+            ),
+            "target": f"Before GW{wildcard_data['deadline']}" if wc_urgent
                 else f"Before DGW run (deadline GW{wildcard_data['deadline']})",
-            "action_now": "Use WC to reshape squad for upcoming DGWs"
-                if wildcard_data["urgency"] == "high"
+            "action_now": f"Use WC — +{wildcard_data.get('horizon_uplift', 0):.0f} total xP over horizon"
+                if wc_urgent
                 else "Improve squad through weekly FTs first",
         }
         plan.append(wc_plan)
@@ -2242,18 +2758,11 @@ async def player_risk(
     manager_id: int,
     db: Session = Depends(get_db),
 ):
-    latest_event = db.query(Event).filter(
-        Event.finished == True, Event.data_checked == True
-    ).order_by(Event.id.desc()).first()
-    picks_gw = latest_event.id if latest_event else 1
     try:
-        picks_data = await get_manager_picks(manager_id, picks_gw)
+        info, picks = await _get_current_squad(manager_id, db)
     except Exception:
         return []
-    if not picks_data:
-        return []
 
-    picks = picks_data["picks"]
     squad_ids = [p["element"] for p in picks]
 
     players_db = {p.id: p for p in db.query(Player).all()}
@@ -2366,126 +2875,182 @@ async def player_risk(
 # xP Accuracy Tracker — predicted vs actual per finished GW
 # ---------------------------------------------------------------------------
 
+BUCKET_KEYS = {
+    "zeros (0)": "zeros",
+    "blanks (1-2)": "blanks",
+    "tickers (3-4)": "tickers",
+    "haulers (5+)": "haulers",
+}
+
+
 @router.get("/accuracy")
-def get_accuracy(db: Session = Depends(get_db)):
-    """Compare per-fixture xP predictions against actual points.
-    Predicts per-GW to avoid the aggregation bug (predict_xp_with_models sums
-    across fixtures per player)."""
-    models = _get_live_models(db)
-    if not models:
-        return {"error": "No trained models available"}
+def get_accuracy(
+    db: Session = Depends(get_db),
+    population: str = Query(
+        "all rows",
+        description="all rows | played (1+ min) | started (60+ min)",
+    ),
+):
+    """Walk-forward accuracy: for each GW, models are trained on PRIOR GWs only.
 
-    rows = build_feature_rows(db)
-    if not rows:
-        return {"error": "No feature rows available"}
+    Previously this trained on every finished GW via _get_live_models and then
+    scored those same rows — training error, not predictive accuracy. It also
+    read predict_xp_with_models' per-player dict, which sums a DGW player's two
+    fixtures into one value and then compared that total against each fixture's
+    actual points separately.
 
-    players = {p.id: p for p in db.query(Player).all()}
-    teams = {t.id: t.short_name for t in db.query(Team).all()}
+    Both are fixed by going through walk_forward_xp (per-fixture predictions,
+    trained only on prior GWs) and analysis.evaluate (baseline recomputed from
+    data on exactly the same rows).
+    """
+    global _cached_accuracy, _cached_accuracy_gw
 
-    by_gw: dict[int, list[dict]] = {}
-    for r in rows:
-        by_gw.setdefault(r["event"], []).append(r)
+    latest_gw = (
+        db.query(Event.id)
+        .filter(Event.finished == True, Event.data_checked == True)
+        .order_by(Event.id.desc())
+        .first()
+    )
+    current_gw = latest_gw[0] if latest_gw else 0
 
-    finished_events = sorted(by_gw.keys())
-    if not finished_events:
-        return {"error": "No finished events"}
+    if _cached_accuracy is None or _cached_accuracy_gw != current_gw:
+        rows = _get_cached_feature_rows(db)
+        if not rows:
+            return {"error": "No feature rows available"}
 
-    gw_results = []
-    all_errors_sq = []
-    all_baseline_errors_sq = []
-    by_pos: dict[str, list[float]] = {}
-    by_bucket: dict[str, dict] = {}
+        predictions = walk_forward_xp(rows)
+        if not predictions:
+            return {"error": "Not enough gameweeks for walk-forward evaluation"}
 
-    bucket_defs = [
-        ("zeros", lambda pts: pts == 0),
-        ("blanks", lambda pts: 1 <= pts <= 2),
-        ("tickers", lambda pts: 3 <= pts <= 4),
-        ("haulers", lambda pts: pts >= 5),
-    ]
-    for bname, _ in bucket_defs:
-        by_bucket[bname] = {"model_errors_sq": [], "baseline_errors_sq": [], "n": 0}
+        baseline_lookup = build_baseline_lookup(db)
+        _cached_accuracy = {
+            "results": compare(predictions, baseline_lookup, db),
+            "predictions": predictions,
+            "baseline_lookup": baseline_lookup,
+        }
+        _cached_accuracy_gw = current_gw
 
-    last_gw_calls = []
+    results = _cached_accuracy["results"]
+    predictions = _cached_accuracy["predictions"]
+    baseline_lookup = _cached_accuracy["baseline_lookup"]
 
-    for ev in finished_events:
-        ev_rows = by_gw[ev]
-        # Predict this GW's rows only — gives per-fixture xP (no cross-fixture sum)
-        gw_xps, _ = predict_xp_with_models(models, ev_rows)
+    pop = results["populations"].get(population)
+    if pop is None:
+        return {
+            "error": f"Unknown population '{population}'",
+            "available": list(results["populations"].keys()),
+        }
 
-        ev_errors_sq = []
-        ev_baseline_sq = []
-        for r in ev_rows:
-            pid = r["player_id"]
-            actual = r["actual_points"]
-            predicted = gw_xps.get(pid, 0)
-            baseline = r.get("pts_per_app", 0)
-            err_sq = (actual - predicted) ** 2
-            bl_err_sq = (actual - baseline) ** 2
-            ev_errors_sq.append(err_sq)
-            ev_baseline_sq.append(bl_err_sq)
-            all_errors_sq.append(err_sq)
-            all_baseline_errors_sq.append(bl_err_sq)
-
-            pos_name = POS_NAMES.get(r.get("element_type", 0), "?")
-            by_pos.setdefault(pos_name, []).append(err_sq)
-
-            for bname, bfn in bucket_defs:
-                if bfn(actual):
-                    by_bucket[bname]["model_errors_sq"].append(err_sq)
-                    by_bucket[bname]["baseline_errors_sq"].append(bl_err_sq)
-                    by_bucket[bname]["n"] += 1
-                    break
-
-            if ev == finished_events[-1]:
-                p = players.get(pid)
-                last_gw_calls.append({
-                    "player": p.web_name if p else f"#{pid}",
-                    "team": teams.get(p.team, "?") if p else "?",
-                    "pos": POS_NAMES.get(p.element_type, "?") if p else "?",
-                    "predicted": round(predicted, 2),
-                    "actual": actual,
-                    "diff": round(abs(actual - predicted), 2),
-                })
-
-        if ev_errors_sq:
-            gw_results.append({
-                "event": ev,
-                "rmse": round(math.sqrt(sum(ev_errors_sq) / len(ev_errors_sq)), 3),
-                "baseline_rmse": round(math.sqrt(sum(ev_baseline_sq) / len(ev_baseline_sq)), 3),
-                "n_players": len(ev_errors_sq),
-            })
-
-    overall_rmse = round(math.sqrt(sum(all_errors_sq) / len(all_errors_sq)), 3) if all_errors_sq else 0
-    baseline_rmse = round(math.sqrt(sum(all_baseline_errors_sq) / len(all_baseline_errors_sq)), 3) if all_baseline_errors_sq else 0
-
-    pos_out = {}
-    for pos, errs in by_pos.items():
-        pos_out[pos] = {"rmse": round(math.sqrt(sum(errs) / len(errs)), 3), "n": len(errs)}
+    overall_rmse = round(pop["overall"]["model"]["rmse"], 3)
+    baseline_rmse = round(pop["overall"]["baseline"]["rmse"], 3)
 
     bucket_out = {}
-    for bname, bdata in by_bucket.items():
-        if bdata["model_errors_sq"]:
-            bucket_out[bname] = {
-                "model_rmse": round(math.sqrt(sum(bdata["model_errors_sq"]) / len(bdata["model_errors_sq"])), 3),
-                "baseline_rmse": round(math.sqrt(sum(bdata["baseline_errors_sq"]) / len(bdata["baseline_errors_sq"])), 3),
-                "n": bdata["n"],
-            }
+    for label, seg in pop["buckets"].items():
+        bucket_out[BUCKET_KEYS.get(label, label)] = {
+            "model_rmse": round(seg["model"]["rmse"], 3),
+            "baseline_rmse": round(seg["baseline"]["rmse"], 3),
+            "n": seg["model"]["n"],
+        }
 
+    pos_out = {
+        label: {
+            "rmse": round(seg["model"]["rmse"], 3),
+            "baseline_rmse": round(seg["baseline"]["rmse"], 3),
+            "n": seg["model"]["n"],
+        }
+        for label, seg in pop["positions"].items()
+    }
+
+    # Per-GW trend, restricted to the selected population. Baseline is scored on
+    # the same rows, so rows without a baseline value are excluded from both.
+    pop_filter = EVAL_POPULATIONS[population]
+    by_gw_rows: dict[int, list[dict]] = {}
+    for p in predictions:
+        if pop_filter(p) and (p["player_id"], p["event"]) in baseline_lookup:
+            by_gw_rows.setdefault(p["event"], []).append(p)
+
+    gw_results = []
+    for ev in sorted(by_gw_rows):
+        ev_preds = by_gw_rows[ev]
+        errs = [(p["actual_points"] - p["predicted_points"]) ** 2 for p in ev_preds]
+        base_errs = [
+            (p["actual_points"] - baseline_lookup[(p["player_id"], p["event"])]) ** 2
+            for p in ev_preds
+        ]
+        gw_results.append({
+            "event": ev,
+            "rmse": round(math.sqrt(sum(errs) / len(errs)), 3),
+            "baseline_rmse": round(math.sqrt(sum(base_errs) / len(base_errs)), 3),
+            "n_players": len(ev_preds),
+        })
+
+    # Best / worst calls on the most recent evaluated GW
+    players = {p.id: p for p in db.query(Player).all()}
+    teams = {t.id: t.short_name for t in db.query(Team).all()}
+    last_event = max(by_gw_rows) if by_gw_rows else None
+    last_gw_calls = []
+    for p in by_gw_rows.get(last_event, []):
+        player = players.get(p["player_id"])
+        last_gw_calls.append({
+            "player": player.web_name if player else f"#{p['player_id']}",
+            "team": teams.get(player.team, "?") if player else "?",
+            "pos": POS_NAMES.get(player.element_type, "?") if player else "?",
+            "predicted": round(p["predicted_points"], 2),
+            "actual": p["actual_points"],
+            "diff": round(abs(p["actual_points"] - p["predicted_points"]), 2),
+        })
     last_gw_calls.sort(key=lambda x: x["diff"], reverse=True)
     biggest_misses = last_gw_calls[:10]
-    last_gw_calls.sort(key=lambda x: x["diff"])
-    best_calls = last_gw_calls[:10]
+    best_calls = sorted(last_gw_calls, key=lambda x: x["diff"])[:10]
+
+    # Ranking + calibration. Bucket-conditional RMSE cannot measure whether the
+    # model IDENTIFIES returns — a true conditional-mean predictor minimises
+    # RMSE and then looks bad on any outcome-selected bucket. These do measure it.
+    rank = pop.get("ranking", {})
+    identification = {
+        "haul_base_rate": round(rank.get("model", {}).get("haul_base_rate", 0), 4),
+        "model": {
+            "spearman": round(rank.get("model", {}).get("spearman", 0), 4),
+            "precision_at": {str(k): round(v, 4) for k, v in rank.get("model", {}).get("precision_at", {}).items()},
+            "mean_actual_at": {str(k): round(v, 3) for k, v in rank.get("model", {}).get("mean_actual_at", {}).items()},
+        },
+        "baseline": {
+            "spearman": round(rank.get("baseline", {}).get("spearman", 0), 4),
+            "precision_at": {str(k): round(v, 4) for k, v in rank.get("baseline", {}).get("precision_at", {}).items()},
+            "mean_actual_at": {str(k): round(v, 3) for k, v in rank.get("baseline", {}).get("mean_actual_at", {}).items()},
+        },
+    }
+    calibration = [
+        {
+            "pred_lo": round(b["pred_lo"], 2),
+            "pred_hi": round(b["pred_hi"], 2),
+            "n": b["n"],
+            "mean_pred": round(b["mean_pred"], 3),
+            "mean_actual": round(b["mean_actual"], 3),
+            "gap": round(b["mean_actual"] - b["mean_pred"], 3),
+            "haul_rate": round(b["haul_rate"], 4),
+        }
+        for b in pop.get("calibration", [])
+    ]
 
     return {
+        "walk_forward": True,
+        "population": population,
+        "available_populations": list(results["populations"].keys()),
+        "identification": identification,
+        "calibration": calibration,
         "overall_rmse": overall_rmse,
         "baseline_rmse": baseline_rmse,
+        "overall_mae": round(pop["overall"]["model"]["mae"], 3),
+        "baseline_mae": round(pop["overall"]["baseline"]["mae"], 3),
         "improvement_pct": round((1 - overall_rmse / baseline_rmse) * 100, 1) if baseline_rmse > 0 else 0,
-        "total_predictions": len(all_errors_sq),
+        "total_predictions": pop["overall"]["model"]["n"],
+        "dropped_no_baseline": results["dropped_no_baseline"],
         "by_gw": gw_results,
         "by_position": pos_out,
         "by_bucket": bucket_out,
         "recent_calls": {
-            "event": finished_events[-1],
+            "event": last_event,
             "biggest_misses": biggest_misses,
             "best_calls": best_calls,
         },
@@ -2690,3 +3255,83 @@ async def get_price_watch(db: Session = Depends(get_db)):
         "fallers": fallers[:15],
         "your_squad_alerts": [],
     }
+
+
+# ── Manual transfers ────────────────────────────────────────────────
+
+class ManualTransferInput(BaseModel):
+    out_id: int
+    in_id: int
+
+def _serialize_manual(rows):
+    return [{"out": r.out_player_id, "in": r.in_player_id} for r in rows]
+
+@router.post("/manual-transfers/{manager_id}")
+async def add_manual_transfer(
+    manager_id: int,
+    transfer: ManualTransferInput,
+    db: Session = Depends(get_db),
+):
+    """Record a manual transfer that the FPL API can't see yet (pre-deadline)."""
+    exists = db.query(ManualTransferModel).filter(
+        ManualTransferModel.manager_id == manager_id,
+        ManualTransferModel.out_player_id == transfer.out_id,
+        ManualTransferModel.in_player_id == transfer.in_id,
+    ).first()
+    if exists:
+        rows = db.query(ManualTransferModel).filter(ManualTransferModel.manager_id == manager_id).all()
+        return {"status": "already_exists", "transfers": _serialize_manual(rows)}
+    row = ManualTransferModel(manager_id=manager_id, out_player_id=transfer.out_id, in_player_id=transfer.in_id)
+    db.add(row)
+    db.commit()
+    rows = db.query(ManualTransferModel).filter(ManualTransferModel.manager_id == manager_id).all()
+    return {"status": "added", "transfers": _serialize_manual(rows)}
+
+@router.delete("/manual-transfers/{manager_id}")
+async def clear_manual_transfers(manager_id: int, db: Session = Depends(get_db)):
+    """Clear all manual transfers for a manager."""
+    db.query(ManualTransferModel).filter(ManualTransferModel.manager_id == manager_id).delete()
+    db.commit()
+    return {"status": "cleared"}
+
+@router.delete("/manual-transfers/{manager_id}/{out_id}/{in_id}")
+async def remove_manual_transfer(manager_id: int, out_id: int, in_id: int, db: Session = Depends(get_db)):
+    """Remove a single manual transfer."""
+    db.query(ManualTransferModel).filter(
+        ManualTransferModel.manager_id == manager_id,
+        ManualTransferModel.out_player_id == out_id,
+        ManualTransferModel.in_player_id == in_id,
+    ).delete()
+    db.commit()
+    rows = db.query(ManualTransferModel).filter(ManualTransferModel.manager_id == manager_id).all()
+    return {"status": "removed", "transfers": _serialize_manual(rows)}
+
+@router.get("/manual-transfers/{manager_id}")
+async def get_manual_transfers_endpoint(manager_id: int, db: Session = Depends(get_db)):
+    """Get all manual transfers for a manager."""
+    rows = db.query(ManualTransferModel).filter(ManualTransferModel.manager_id == manager_id).all()
+    return {"transfers": _serialize_manual(rows)}
+
+@router.get("/player-search")
+async def player_search(
+    q: str = Query(..., min_length=2),
+    db: Session = Depends(get_db),
+):
+    """Search players by name for the manual transfer UI."""
+    players = db.query(Player).filter(
+        Player.web_name.ilike(f"%{q}%")
+    ).order_by(Player.total_points.desc()).limit(20).all()
+    teams_map = {t.id: t.short_name for t in db.query(Team).all()}
+    return [
+        {
+            "id": p.id,
+            "web_name": p.web_name,
+            "position": POS_NAMES.get(p.element_type, "?"),
+            "element_type": p.element_type,
+            "team": teams_map.get(p.team, "?"),
+            "cost": p.now_cost,
+            "total_points": p.total_points,
+            "selected_by_percent": float(p.selected_by_percent or 0),
+        }
+        for p in players
+    ]

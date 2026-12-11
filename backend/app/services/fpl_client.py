@@ -169,6 +169,10 @@ def _upsert_player_fixture(db: Session, player_id: int, history: list[dict]) -> 
             expected_assists=float(h["expected_assists"]) if h.get("expected_assists") else None,
             expected_goal_involvements=float(h["expected_goal_involvements"]) if h.get("expected_goal_involvements") else None,
             expected_goals_conceded=float(h["expected_goals_conceded"]) if h.get("expected_goals_conceded") else None,
+            influence=float(h["influence"]) if h.get("influence") else None,
+            creativity=float(h["creativity"]) if h.get("creativity") else None,
+            threat=float(h["threat"]) if h.get("threat") else None,
+            ict_index=float(h["ict_index"]) if h.get("ict_index") else None,
             starts=h.get("starts", 0),
             defensive_contribution=h.get("defensive_contribution", 0),
             selected=h.get("selected"),
@@ -208,6 +212,13 @@ async def get_manager_info(manager_id: int):
 async def get_manager_history(manager_id: int):
     async with httpx.AsyncClient() as client:
         r = await client.get(f"{FPL_BASE}/entry/{manager_id}/history/")
+        r.raise_for_status()
+        return r.json()
+
+
+async def get_manager_transfers(manager_id: int):
+    async with httpx.AsyncClient() as client:
+        r = await client.get(f"{FPL_BASE}/entry/{manager_id}/transfers/")
         r.raise_for_status()
         return r.json()
 

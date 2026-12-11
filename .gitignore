@@ -2,3 +2,5 @@ backend/venv/
 __pycache__/
 *.pyc
 backend/fpl.db
+backend/data/historical/
+backend/data/models/

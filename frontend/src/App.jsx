@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useRef, useCallback, useLayoutEffect } from 'react'
 import { ScatterChart, Scatter, XAxis, YAxis, CartesianGrid, Tooltip as RTooltip, ResponsiveContainer, BarChart, Bar, Cell, LineChart, Line } from 'recharts'
-import { LayoutDashboard, Target, Crown, Users, Activity, TrendingUp, Zap, Radio, Grid3x3, User, ArrowLeftRight, Calendar, CalendarDays, BarChart3, ChevronLeft, ChevronRight, Menu, Sun, Moon, UserCircle, LogOut, Trophy, Gem, ClipboardList, Bolt, Shuffle, Link2, ChevronDown, ChevronUp, Crosshair, DollarSign, Shield, AlertTriangle, BarChart2, Percent } from 'lucide-react'
+import { LayoutDashboard, Target, Crown, Users, Activity, TrendingUp, Zap, Radio, Grid3x3, User, ArrowLeftRight, Calendar, CalendarDays, BarChart3, ChevronLeft, ChevronRight, Menu, Sun, Moon, UserCircle, LogOut, Trophy, Gem, ClipboardList, Bolt, Shuffle, Link2, ChevronDown, ChevronUp, Crosshair, DollarSign, Shield, AlertTriangle, BarChart2, Percent, Search, X, Plus } from 'lucide-react'
 import './App.css'
 
 const API = 'http://localhost:8081/api'
@@ -2072,6 +2072,71 @@ function TransferEnrBadges({ t, side = 'in' }) {
 
 function PickTeamView({ data, managerId, freeTransfers, setFreeTransfers, onFetch }) {
   const [signalFilter, setSignalFilter] = useState('auto')
+  const [manualTransfers, setManualTransfers] = useState([])
+  const [showTransferForm, setShowTransferForm] = useState(false)
+  const [selectedOut, setSelectedOut] = useState(null)
+  const [searchQuery, setSearchQuery] = useState('')
+  const [searchResults, setSearchResults] = useState([])
+  const [searching, setSearching] = useState(false)
+  const searchTimeout = useRef(null)
+
+  useEffect(() => {
+    if (!managerId) return
+    fetch(`${API}/analytics/manual-transfers/${managerId}`)
+      .then(r => r.json())
+      .then(d => setManualTransfers(d.transfers || []))
+      .catch(() => {})
+  }, [managerId])
+
+  const addManualTransfer = async (outId, inId) => {
+    try {
+      const r = await fetch(`${API}/analytics/manual-transfers/${managerId}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ out_id: outId, in_id: inId }),
+      })
+      const d = await r.json()
+      setManualTransfers(d.transfers || [])
+      setShowTransferForm(false)
+      setSelectedOut(null)
+      setSearchQuery('')
+      setSearchResults([])
+      onFetch()
+    } catch (e) { console.error(e) }
+  }
+
+  const removeManualTransfer = async (outId, inId) => {
+    try {
+      await fetch(`${API}/analytics/manual-transfers/${managerId}/${outId}/${inId}`, { method: 'DELETE' })
+      setManualTransfers(prev => prev.filter(t => !(t.out === outId && t.in === inId)))
+      onFetch()
+    } catch (e) { console.error(e) }
+  }
+
+  const clearAllManual = async () => {
+    try {
+      await fetch(`${API}/analytics/manual-transfers/${managerId}`, { method: 'DELETE' })
+      setManualTransfers([])
+      onFetch()
+    } catch (e) { console.error(e) }
+  }
+
+  const handleSearch = (q) => {
+    setSearchQuery(q)
+    if (searchTimeout.current) clearTimeout(searchTimeout.current)
+    if (q.length < 2) { setSearchResults([]); return }
+    setSearching(true)
+    searchTimeout.current = setTimeout(async () => {
+      try {
+        const r = await fetch(`${API}/analytics/player-search?q=${encodeURIComponent(q)}`)
+        const results = await r.json()
+        const squadIds = new Set((data?.squad || []).map(s => s.player_id))
+        setSearchResults(results.filter(p => !squadIds.has(p.id)))
+      } catch { setSearchResults([]) }
+      setSearching(false)
+    }, 300)
+  }
+
   if (!managerId) return <div className="view myteam-view"><p className="no-manager-msg">Link your FPL account in the top-right menu to use Pick Team.</p></div>
   return (
     <div className="view myteam-view">
@@ -2083,6 +2148,93 @@ function PickTeamView({ data, managerId, freeTransfers, setFreeTransfers, onFetc
           </select>
         </label>
         <button onClick={onFetch}>Refresh</button>
+      </div>
+
+      {/* Manual Transfers */}
+      <div className="manual-transfers-section">
+        <div className="manual-transfers-header">
+          <h3>Manual Transfers</h3>
+          <div className="manual-transfers-actions">
+            {manualTransfers.length > 0 && (
+              <button className="btn-sm btn-danger" onClick={clearAllManual}>Clear All</button>
+            )}
+            <button className="btn-sm btn-primary" onClick={() => { setShowTransferForm(!showTransferForm); setSelectedOut(null); setSearchQuery(''); setSearchResults([]) }}>
+              <Plus size={14} strokeWidth={2} /> Add Transfer
+            </button>
+          </div>
+        </div>
+        <p className="manual-transfers-hint">Record transfers you've made on FPL that haven't hit the API yet (pre-deadline).</p>
+
+        {manualTransfers.length > 0 && (
+          <div className="manual-transfers-list">
+            {manualTransfers.map((t, i) => {
+              const outPlayer = data?.squad?.find(s => s.player_id === t.out)
+              const inPlayer = data?.squad?.find(s => s.player_id === t.in)
+              return (
+                <div key={i} className="manual-transfer-item">
+                  <span className="mt-out">{outPlayer?.web_name || `#${t.out}`}</span>
+                  <ArrowLeftRight size={14} strokeWidth={1.5} />
+                  <span className="mt-in">{inPlayer?.web_name || `#${t.in}`}</span>
+                  <button className="mt-remove" onClick={() => removeManualTransfer(t.out, t.in)} title="Remove">
+                    <X size={14} strokeWidth={2} />
+                  </button>
+                </div>
+              )
+            })}
+          </div>
+        )}
+
+        {showTransferForm && (
+          <div className="manual-transfer-form">
+            <div className="mt-step">
+              <label>Player Out (from your squad)</label>
+              <div className="mt-squad-grid">
+                {(data?.squad || []).map(s => (
+                  <button
+                    key={s.player_id}
+                    className={`mt-player-chip ${selectedOut === s.player_id ? 'selected' : ''}`}
+                    onClick={() => setSelectedOut(s.player_id)}
+                  >
+                    <span className={`pos-dot pos-${s.position}`} />
+                    {s.web_name}
+                    <span className="mt-chip-meta">{s.team}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+            {selectedOut && (
+              <div className="mt-step">
+                <label>Player In (search)</label>
+                <div className="mt-search-box">
+                  <Search size={14} strokeWidth={1.5} />
+                  <input
+                    type="text"
+                    placeholder="Search player name..."
+                    value={searchQuery}
+                    onChange={e => handleSearch(e.target.value)}
+                    autoFocus
+                  />
+                  {searching && <span className="mt-spinner" />}
+                </div>
+                {searchResults.length > 0 && (
+                  <div className="mt-search-results">
+                    {searchResults.map(p => (
+                      <button
+                        key={p.id}
+                        className="mt-search-result"
+                        onClick={() => addManualTransfer(selectedOut, p.id)}
+                      >
+                        <span className={`pos pos-${p.position}`}>{p.position}</span>
+                        <span className="mt-result-name">{p.web_name}</span>
+                        <span className="mt-result-meta">{p.team} · {formatCost(p.cost)} · {p.total_points}pts</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {data?.error && <div className="error-msg">{data.error}</div>}
@@ -2222,7 +2374,7 @@ function MyTeamView({ data, managerId, onFetch }) {
               <span className="stat-value">{data.overall_points ?? '-'}</span>
             </div>
             <div className="stat-card">
-              <span className="stat-label">GW {data.gameweek} xP</span>
+              <span className="stat-label">GW {data.gameweek}{data.active_chip ? ` (${data.active_chip.toUpperCase()})` : ''} xP</span>
               <span className="stat-value">{data.starting_xp.toFixed(1)}</span>
             </div>
             <div className="stat-card">
@@ -2599,8 +2751,132 @@ function MiniPitch({ xi, bench, captain, showBench = false }) {
   )
 }
 
+function NecessityMeter({ value, label }) {
+  const color = value >= 70 ? 'var(--green)' : value >= 40 ? 'var(--accent)' : 'var(--text-muted)'
+  const urgencyLabel = value >= 70 ? 'Play now' : value >= 40 ? 'Soon' : 'Wait'
+  return (
+    <div className="necessity-meter">
+      {label && <span className="necessity-label">{label}</span>}
+      <div className="necessity-track">
+        <div className="necessity-fill" style={{ width: `${value}%`, background: color }} />
+        <div className="necessity-markers">
+          <span className="necessity-marker" style={{ left: '40%' }} />
+          <span className="necessity-marker" style={{ left: '70%' }} />
+        </div>
+      </div>
+      <div className="necessity-footer">
+        <span className="necessity-score" style={{ color }}>{value}</span>
+        <span className="necessity-urgency" style={{ color }}>{urgencyLabel}</span>
+      </div>
+    </div>
+  )
+}
+
+function DecisionFlow({ factors }) {
+  if (!factors?.length) return null
+  return (
+    <div className="decision-flow">
+      {factors.map((f, i) => (
+        <div key={i} className="df-step">
+          <div className={`df-dot ${f.passed ? 'df-dot-yes' : 'df-dot-no'}`} />
+          {i < factors.length - 1 && <div className="df-line" />}
+          <div className="df-content">
+            <span className="df-check">{f.check}</span>
+            <span className={`df-result ${f.passed ? 'df-result-yes' : 'df-result-no'}`}>{f.result}</span>
+          </div>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function ChipMath({ chip, math }) {
+  if (!math) return null
+  const tw = math.this_week || {}
+  const bw = math.best_week || {}
+  const hasBoth = tw.gw && bw.gw
+
+  if (chip === 'triple_captain') {
+    return (
+      <div className="chip-math">
+        {tw.gw && (
+          <div className="cm-row">
+            <span className="cm-label">GW{tw.gw} {tw.has_dgw ? '(DGW)' : ''}</span>
+            <span className="cm-detail">{tw.captain} — {tw.captain_xp} xP captain</span>
+            <span className="cm-value">TC value: <strong>{tw.tc_value} xP</strong></span>
+          </div>
+        )}
+        {bw.gw && (
+          <div className="cm-row cm-row-best">
+            <span className="cm-label">GW{bw.gw} {bw.has_dgw ? '(DGW)' : ''}</span>
+            <span className="cm-detail">{bw.captain} — {bw.captain_xp} xP captain</span>
+            <span className="cm-value">TC value: <strong>{bw.tc_value} xP</strong></span>
+          </div>
+        )}
+        {hasBoth && (
+          <div className="cm-delta">
+            Waiting gains <strong>{(bw.tc_value - tw.tc_value).toFixed(1)} xP</strong>
+          </div>
+        )}
+      </div>
+    )
+  }
+  if (chip === 'bench_boost') {
+    return (
+      <div className="chip-math">
+        {tw.gw && (
+          <div className="cm-row">
+            <span className="cm-label">GW{tw.gw}</span>
+            <span className="cm-detail">Bench: {tw.bench_xp} xP ({tw.bench_dgw} doubling)</span>
+            <span className="cm-value">BB value: <strong>{tw.bench_xp} xP</strong></span>
+          </div>
+        )}
+        {bw.gw && (
+          <div className="cm-row cm-row-best">
+            <span className="cm-label">GW{bw.gw}</span>
+            <span className="cm-detail">Bench: {bw.bench_xp} xP ({bw.bench_dgw} doubling)</span>
+            <span className="cm-value">BB value: <strong>{bw.bench_xp} xP</strong></span>
+          </div>
+        )}
+        {hasBoth && (
+          <div className="cm-delta">
+            Waiting gains <strong>{(bw.bench_xp - tw.bench_xp).toFixed(1)} xP</strong>
+          </div>
+        )}
+      </div>
+    )
+  }
+  if (chip === 'free_hit') {
+    return (
+      <div className="chip-math">
+        {tw.gw && (
+          <div className="cm-row">
+            <span className="cm-label">GW{tw.gw}</span>
+            <span className="cm-detail">Your XI: {tw.current_xi_xp} xP → FH XI: {tw.fh_xi_xp} xP ({tw.squad_blanks} blanking)</span>
+            <span className="cm-value">FH uplift: <strong>+{tw.uplift} xP</strong></span>
+          </div>
+        )}
+        {bw.gw && (
+          <div className="cm-row cm-row-best">
+            <span className="cm-label">GW{bw.gw}</span>
+            <span className="cm-detail">Your XI: {bw.current_xi_xp} xP → FH XI: {bw.fh_xi_xp} xP ({bw.squad_blanks} blanking)</span>
+            <span className="cm-value">FH uplift: <strong>+{bw.uplift} xP</strong></span>
+          </div>
+        )}
+        {hasBoth && (
+          <div className="cm-delta">
+            Waiting gains <strong>{(bw.uplift - tw.uplift).toFixed(1)} xP</strong> uplift
+          </div>
+        )}
+      </div>
+    )
+  }
+  return null
+}
+
 function ChipStrategyView({ data, managerId, onFetch }) {
   const [expandedChip, setExpandedChip] = useState(null)
+  const [expandedSection, setExpandedSection] = useState({})
   const [expandedEnabler, setExpandedEnabler] = useState(null)
 
   if (!managerId) return <div className="view"><p className="no-manager-msg">Link your FPL account in the top-right menu to view chip strategy.</p></div>
@@ -2611,6 +2887,12 @@ function ChipStrategyView({ data, managerId, onFetch }) {
     const Icon = CHIP_ICON_MAP[chip] || Target
     return <Icon size={size} strokeWidth={1.5} />
   }
+
+  const toggleSection = (chipKey, section) => {
+    const key = `${chipKey}-${section}`
+    setExpandedSection(prev => ({ ...prev, [key]: !prev[key] }))
+  }
+  const isSectionOpen = (chipKey, section) => expandedSection[`${chipKey}-${section}`]
 
   return (
     <div className="view chips-view">
@@ -2637,31 +2919,6 @@ function ChipStrategyView({ data, managerId, onFetch }) {
             </div>
           )}
         </div>
-      )}
-
-      {/* Season Chip Plan */}
-      {data.plan?.length > 0 && (
-        <>
-          <h3>Season chip plan</h3>
-          <div className="chip-plan">
-            {data.plan.map((p, i) => (
-              <div key={i} className={`chip-plan-row chip-plan-${p.verdict}`}>
-                <span className="chip-plan-icon"><ChipIcon chip={p.chip} /></span>
-                <div className="chip-plan-info">
-                  <span className="chip-plan-label">{p.label}</span>
-                  <span className="chip-plan-reason">{p.reason}</span>
-                </div>
-                <div className="chip-plan-target">
-                  <span className="chip-plan-target-label">Target</span>
-                  <span className="chip-plan-target-val">{p.target || '—'}</span>
-                </div>
-                {p.action_now && (
-                  <span className="chip-plan-action">{p.action_now}</span>
-                )}
-              </div>
-            ))}
-          </div>
-        </>
       )}
 
       {/* Chips used + reset info */}
@@ -2703,6 +2960,199 @@ function ChipStrategyView({ data, managerId, onFetch }) {
         </div>
       )}
 
+      {/* Per-chip learnable cards */}
+      {data.chips?.length > 0 && (
+        <div className="chip-learnable-cards">
+          {data.chips.map(c => (
+            <div key={c.chip} className={`chip-learn-card chip-learn-${c.verdict}`}>
+              <div className="clc-header">
+                <div className="clc-title-row">
+                  <ChipIcon chip={c.chip} size={20} />
+                  <span className="clc-name">{c.label}</span>
+                  <span className={`chip-verdict chip-verdict-${c.verdict}`}>{c.verdict}</span>
+                </div>
+                <div className="clc-reason">{c.reason}</div>
+              </div>
+
+              <NecessityMeter value={c.necessity} />
+
+              {/* Expandable: Learn */}
+              {c.explainer && (
+                <div className="clc-section">
+                  <button className="clc-section-btn" onClick={() => toggleSection(c.chip, 'learn')}>
+                    {isSectionOpen(c.chip, 'learn') ? <ChevronUp size={13} strokeWidth={1.5} /> : <ChevronDown size={13} strokeWidth={1.5} />}
+                    Learn
+                  </button>
+                  {isSectionOpen(c.chip, 'learn') && (
+                    <div className="clc-explainer">
+                      <div className="clc-exp-row"><span className="clc-exp-label">What it does</span><span>{c.explainer.what}</span></div>
+                      <div className="clc-exp-row"><span className="clc-exp-label">Best use</span><span>{c.explainer.when_best}</span></div>
+                      <div className="clc-exp-row clc-exp-warn"><span className="clc-exp-label">Common mistake</span><span>{c.explainer.common_mistake}</span></div>
+                      <div className="clc-exp-row"><span className="clc-exp-label">Edge case</span><span>{c.explainer.edge_case}</span></div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Expandable: Why this verdict */}
+              {c.decision_factors?.length > 0 && (
+                <div className="clc-section">
+                  <button className="clc-section-btn" onClick={() => toggleSection(c.chip, 'why')}>
+                    {isSectionOpen(c.chip, 'why') ? <ChevronUp size={13} strokeWidth={1.5} /> : <ChevronDown size={13} strokeWidth={1.5} />}
+                    Why this verdict
+                  </button>
+                  {isSectionOpen(c.chip, 'why') && (
+                    <DecisionFlow factors={c.decision_factors} />
+                  )}
+                </div>
+              )}
+
+              {/* Expandable: The math */}
+              {c.math && (
+                <div className="clc-section">
+                  <button className="clc-section-btn" onClick={() => toggleSection(c.chip, 'math')}>
+                    {isSectionOpen(c.chip, 'math') ? <ChevronUp size={13} strokeWidth={1.5} /> : <ChevronDown size={13} strokeWidth={1.5} />}
+                    The numbers
+                  </button>
+                  {isSectionOpen(c.chip, 'math') && (
+                    <ChipMath chip={c.chip} math={c.math} />
+                  )}
+                </div>
+              )}
+
+              {/* Show squad for play verdict */}
+              {c.verdict === 'play' && c.next_gw?.xi && (
+                <div className="clc-section">
+                  <button className="clc-section-btn" onClick={() => toggleSection(c.chip, 'squad')}>
+                    {isSectionOpen(c.chip, 'squad') ? <ChevronUp size={13} strokeWidth={1.5} /> : <ChevronDown size={13} strokeWidth={1.5} />}
+                    Your squad this week
+                  </button>
+                  {isSectionOpen(c.chip, 'squad') && (
+                    <MiniPitch xi={c.next_gw.xi} bench={c.next_gw.bench} captain={c.next_gw.captain} showBench={c.chip === 'bench_boost'} />
+                  )}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Wildcard as enabler */}
+      {data.wildcard && (
+        <div className={`chip-learn-card chip-learn-wc chip-learn-${data.wildcard.urgency === 'high' ? 'use_before' : 'hold'}`}>
+          <div className="clc-header">
+            <div className="clc-title-row">
+              <ChipIcon chip={data.wildcard.chip} size={20} />
+              <span className="clc-name">{data.wildcard.label}</span>
+              <span className={`wc-urgency wc-urgency-${data.wildcard.urgency}`}>
+                {data.wildcard.urgency} urgency
+              </span>
+            </div>
+            <div className="clc-reason">{data.wildcard.transfers_needed} transfers to optimal squad</div>
+          </div>
+
+          <NecessityMeter value={data.wildcard.necessity} />
+
+          {/* Learn */}
+          {data.wildcard.explainer && (
+            <div className="clc-section">
+              <button className="clc-section-btn" onClick={() => toggleSection('wc', 'learn')}>
+                {isSectionOpen('wc', 'learn') ? <ChevronUp size={13} strokeWidth={1.5} /> : <ChevronDown size={13} strokeWidth={1.5} />}
+                Learn
+              </button>
+              {isSectionOpen('wc', 'learn') && (
+                <div className="clc-explainer">
+                  <div className="clc-exp-row"><span className="clc-exp-label">What it does</span><span>{data.wildcard.explainer.what}</span></div>
+                  <div className="clc-exp-row"><span className="clc-exp-label">Best use</span><span>{data.wildcard.explainer.when_best}</span></div>
+                  <div className="clc-exp-row clc-exp-warn"><span className="clc-exp-label">Common mistake</span><span>{data.wildcard.explainer.common_mistake}</span></div>
+                  <div className="clc-exp-row"><span className="clc-exp-label">Edge case</span><span>{data.wildcard.explainer.edge_case}</span></div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* What WC unlocks */}
+          {data.wildcard.enables?.length > 0 && (
+            <div className="clc-section">
+              <button className="clc-section-btn" onClick={() => toggleSection('wc', 'enables')}>
+                {isSectionOpen('wc', 'enables') ? <ChevronUp size={13} strokeWidth={1.5} /> : <ChevronDown size={13} strokeWidth={1.5} />}
+                What wildcard unlocks
+              </button>
+              {isSectionOpen('wc', 'enables') && (
+                <div className="wc-enables">
+                  {data.wildcard.enables.map((e, idx) => {
+                    const isExp = expandedEnabler === idx
+                    return (
+                      <div key={idx} className="wc-enable-row">
+                        <div className="wc-enable-header" onClick={() => setExpandedEnabler(isExp ? null : idx)}>
+                          <Link2 size={14} strokeWidth={1.5} />
+                          <span className="wc-enable-chip">{e.target_label} GW{e.target_gw}</span>
+                          <span className="wc-enable-compare">
+                            {e.without_wc} → {e.with_wc} xP
+                          </span>
+                          <span className="wc-enable-uplift" style={{ color: e.uplift > 0 ? 'var(--green)' : 'var(--text-muted)' }}>
+                            +{e.uplift} xP
+                          </span>
+                          {e.xi && (isExp ? <ChevronUp size={14} strokeWidth={1.5} /> : <ChevronDown size={14} strokeWidth={1.5} />)}
+                        </div>
+                        {isExp && e.xi && (
+                          <MiniPitch xi={e.xi} bench={e.bench} captain={e.captain} showBench />
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Transfers in/out */}
+          {data.wildcard.transfers_out?.length > 0 && (
+            <div className="clc-section">
+              <button className="clc-section-btn" onClick={() => setExpandedChip(expandedChip === 'wc-transfers' ? null : 'wc-transfers')}>
+                {expandedChip === 'wc-transfers' ? <ChevronUp size={13} strokeWidth={1.5} /> : <ChevronDown size={13} strokeWidth={1.5} />}
+                {data.wildcard.transfers_needed} transfers needed
+              </button>
+              {expandedChip === 'wc-transfers' && (
+                <div className="wc-transfer-lists">
+                  <div className="wc-transfer-col">
+                    <span className="wc-transfer-heading wc-transfer-out-heading">Sell</span>
+                    {data.wildcard.transfers_out.map(t => (
+                      <div key={t.id} className="wc-transfer-row wc-transfer-out">
+                        <span className="wc-transfer-name">{t.name}</span>
+                        <span className="wc-transfer-meta">{t.pos} · {t.team}</span>
+                        <span className="wc-transfer-xp">{t.xp_next_5} xP</span>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="wc-transfer-col">
+                    <span className="wc-transfer-heading wc-transfer-in-heading">Buy</span>
+                    {data.wildcard.transfers_in.map(t => (
+                      <div key={t.id} className="wc-transfer-row wc-transfer-in">
+                        <span className="wc-transfer-name">{t.name}</span>
+                        <span className="wc-transfer-meta">{t.pos} · {t.team} · £{t.price}m</span>
+                        <span className="wc-transfer-xp">{t.xp_next_5} xP</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Optimal squad */}
+          <div className="clc-section">
+            <button className="clc-section-btn" onClick={() => setExpandedChip(expandedChip === 'wc' ? null : 'wc')}>
+              {expandedChip === 'wc' ? <ChevronUp size={13} strokeWidth={1.5} /> : <ChevronDown size={13} strokeWidth={1.5} />}
+              Optimal squad
+            </button>
+            {expandedChip === 'wc' && (
+              <MiniPitch xi={data.wildcard.xi} bench={data.wildcard.bench} captain={data.wildcard.captain} showBench />
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Fixture schedule */}
       {data.schedule?.length > 0 && (
         <div className="chip-schedule-section">
@@ -2724,94 +3174,6 @@ function ChipStrategyView({ data, managerId, onFetch }) {
             </div>
           )}
         </div>
-      )}
-
-      {/* Wildcard as enabler */}
-      {data.wildcard && (
-        <>
-          <h3>Wildcard</h3>
-          <div className="wc-enabler">
-            <div className="wc-header">
-              <div className="wc-header-left">
-                <ChipIcon chip={data.wildcard.chip} />
-                <span className="wc-label">{data.wildcard.label}</span>
-                <span className={`wc-urgency wc-urgency-${data.wildcard.urgency}`}>
-                  {data.wildcard.urgency} urgency
-                </span>
-              </div>
-              <span className="wc-transfers">{data.wildcard.transfers_needed} transfers to optimal</span>
-            </div>
-
-            {data.wildcard.enables?.length > 0 && (
-              <div className="wc-enables">
-                <span className="wc-enables-title">What wildcard unlocks</span>
-                {data.wildcard.enables.map((e, idx) => {
-                  const isExp = expandedEnabler === idx
-                  return (
-                    <div key={idx} className="wc-enable-row">
-                      <div className="wc-enable-header" onClick={() => setExpandedEnabler(isExp ? null : idx)}>
-                        <Link2 size={14} strokeWidth={1.5} />
-                        <span className="wc-enable-chip">{e.target_label} GW{e.target_gw}</span>
-                        <span className="wc-enable-compare">
-                          {e.without_wc} → {e.with_wc} xP
-                        </span>
-                        <span className="wc-enable-uplift" style={{ color: e.uplift > 0 ? 'var(--green)' : 'var(--text-muted)' }}>
-                          +{e.uplift} xP
-                        </span>
-                        {e.xi && (isExp ? <ChevronUp size={14} strokeWidth={1.5} /> : <ChevronDown size={14} strokeWidth={1.5} />)}
-                      </div>
-                      {isExp && e.xi && (
-                        <MiniPitch xi={e.xi} bench={e.bench} captain={e.captain} showBench />
-                      )}
-                    </div>
-                  )
-                })}
-              </div>
-            )}
-
-            {/* Transfers in/out */}
-            {data.wildcard.transfers_out?.length > 0 && (
-              <div className="wc-transfers-section">
-                <button className="chip-expand-btn" onClick={() => setExpandedChip(expandedChip === 'wc-transfers' ? null : 'wc-transfers')}>
-                  {expandedChip === 'wc-transfers' ? <ChevronUp size={14} strokeWidth={1.5} /> : <ChevronDown size={14} strokeWidth={1.5} />}
-                  {expandedChip === 'wc-transfers' ? 'Hide transfers' : `Show ${data.wildcard.transfers_needed} transfers`}
-                </button>
-                {expandedChip === 'wc-transfers' && (
-                  <div className="wc-transfer-lists">
-                    <div className="wc-transfer-col">
-                      <span className="wc-transfer-heading wc-transfer-out-heading">Sell</span>
-                      {data.wildcard.transfers_out.map(t => (
-                        <div key={t.id} className="wc-transfer-row wc-transfer-out">
-                          <span className="wc-transfer-name">{t.name}</span>
-                          <span className="wc-transfer-meta">{t.pos} · {t.team}</span>
-                          <span className="wc-transfer-xp">{t.xp_next_5} xP</span>
-                        </div>
-                      ))}
-                    </div>
-                    <div className="wc-transfer-col">
-                      <span className="wc-transfer-heading wc-transfer-in-heading">Buy</span>
-                      {data.wildcard.transfers_in.map(t => (
-                        <div key={t.id} className="wc-transfer-row wc-transfer-in">
-                          <span className="wc-transfer-name">{t.name}</span>
-                          <span className="wc-transfer-meta">{t.pos} · {t.team} · £{t.price}m</span>
-                          <span className="wc-transfer-xp">{t.xp_next_5} xP</span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-
-            <button className="chip-expand-btn" onClick={() => setExpandedChip(expandedChip === 'wc' ? null : 'wc')}>
-              {expandedChip === 'wc' ? <ChevronUp size={14} strokeWidth={1.5} /> : <ChevronDown size={14} strokeWidth={1.5} />}
-              {expandedChip === 'wc' ? 'Hide optimal squad' : 'Show optimal squad'}
-            </button>
-            {expandedChip === 'wc' && (
-              <MiniPitch xi={data.wildcard.xi} bench={data.wildcard.bench} captain={data.wildcard.captain} showBench />
-            )}
-          </div>
-        </>
       )}
     </div>
   )
@@ -2910,10 +3272,25 @@ function ProbabilitiesView({ data }) {
 }
 
 function AccuracyView({ data }) {
+  const [showWhy, setShowWhy] = useState(false)
   if (data?.error) return <div className="card">{data.error}</div>
   const fdrColor = (rmse, baseline) => rmse < baseline ? 'var(--green)' : 'var(--red)'
+  const ident = data.identification
+  const pct = (v) => v == null ? '—' : `${(v * 100).toFixed(1)}%`
+
   return (
     <div className="accuracy-view">
+      {data.walk_forward && (
+        <div className="acc-method-note">
+          <span className="acc-method-badge">walk-forward</span>
+          <span>
+            Each gameweek is predicted by models trained only on earlier gameweeks.
+            Population: <strong>{data.population}</strong> · {data.total_predictions?.toLocaleString()} rows
+            {data.dropped_no_baseline ? ` · ${data.dropped_no_baseline.toLocaleString()} rows excluded (no baseline history)` : ''}
+          </span>
+        </div>
+      )}
+
       <div className="stat-row">
         <div className="stat-card">
           <span className="stat-label">Model RMSE</span>
@@ -2934,6 +3311,127 @@ function AccuracyView({ data }) {
           <span className="stat-value">{data.total_predictions?.toLocaleString()}</span>
         </div>
       </div>
+
+      {/* Identification — the metric that actually matters for rank */}
+      {ident?.model && (
+        <div className="card">
+          <h3>Identification — can it pick the returns?</h3>
+          <p className="view-subtitle">
+            Haul = 5+ points. Base rate this season is {pct(ident.haul_base_rate)},
+            so that is what picking at random gets you.
+          </p>
+          <div className="data-table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr><th>Metric</th><th>Model</th><th>Baseline</th><th>Random</th></tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Rank correlation</td>
+                  <td style={{ color: 'var(--green)' }}>{ident.model.spearman?.toFixed(3)}</td>
+                  <td>{ident.baseline.spearman?.toFixed(3)}</td>
+                  <td className="meta">0.000</td>
+                </tr>
+                {Object.keys(ident.model.precision_at || {})
+                  .sort((a, b) => Number(a) - Number(b))
+                  .map(n => {
+                    const m = ident.model.precision_at[n]
+                    const b = ident.baseline.precision_at?.[n]
+                    return (
+                      <tr key={`p${n}`}>
+                        <td>Haul rate in top {n}</td>
+                        <td style={{ color: m > b ? 'var(--green)' : 'var(--red)' }}>{pct(m)}</td>
+                        <td>{pct(b)}</td>
+                        <td className="meta">{pct(ident.haul_base_rate)}</td>
+                      </tr>
+                    )
+                  })}
+                {Object.keys(ident.model.mean_actual_at || {})
+                  .sort((a, b) => Number(a) - Number(b))
+                  .map(n => {
+                    const m = ident.model.mean_actual_at[n]
+                    const b = ident.baseline.mean_actual_at?.[n]
+                    return (
+                      <tr key={`m${n}`}>
+                        <td>Avg points, top {n}</td>
+                        <td style={{ color: m > b ? 'var(--green)' : 'var(--red)' }}>{m?.toFixed(2)}</td>
+                        <td>{b?.toFixed(2)}</td>
+                        <td className="meta">—</td>
+                      </tr>
+                    )
+                  })}
+              </tbody>
+            </table>
+          </div>
+
+          <button className="chip-expand-btn" onClick={() => setShowWhy(!showWhy)}>
+            {showWhy ? <ChevronUp size={13} strokeWidth={1.5} /> : <ChevronDown size={13} strokeWidth={1.5} />}
+            Why these metrics and not hauler RMSE
+          </button>
+          {showWhy && (
+            <div className="clc-explainer">
+              <div className="clc-exp-row">
+                <span className="clc-exp-label">The trap</span>
+                <span>
+                  The hauler row in the bucket table below says the model is worse than the
+                  baseline. That reading is misleading. A model that predicts the true average
+                  minimises RMSE by definition — and then scores badly on any bucket you select
+                  by its outcome, because you have deliberately kept only the surprises.
+                </span>
+              </div>
+              <div className="clc-exp-row">
+                <span className="clc-exp-label">Why the baseline "wins" it</span>
+                <span>
+                  A last-5 average is noisy. It sometimes guesses high, so it occasionally lands
+                  near a haul. That is variance, not skill, and you can only copy it by making
+                  your own predictions wilder — which costs accuracy everywhere else.
+                </span>
+              </div>
+              <div className="clc-exp-row">
+                <span className="clc-exp-label">What to read instead</span>
+                <span>
+                  Identifying haulers is a ranking problem. Rank correlation asks whether the
+                  ordering is right; haul rate in the top N asks the practical question — if I
+                  captain your best pick, how often does it return? Those can improve without
+                  any loss elsewhere.
+                </span>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Calibration */}
+      {data.calibration?.length > 0 && (
+        <div className="card">
+          <h3>Calibration — is xP honest at face value?</h3>
+          <p className="view-subtitle">
+            Rows are grouped by predicted xP. If 5 xP means 5 points, the gap column sits near
+            zero. A negative gap means the model promised more than it delivered.
+          </p>
+          <div className="data-table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr><th>xP range</th><th>Rows</th><th>Predicted</th><th>Actual</th><th>Gap</th><th>Haul rate</th></tr>
+              </thead>
+              <tbody>
+                {data.calibration.map((b, i) => (
+                  <tr key={i}>
+                    <td>{b.pred_lo.toFixed(1)} – {b.pred_hi.toFixed(1)}</td>
+                    <td className="meta">{b.n}</td>
+                    <td>{b.mean_pred.toFixed(2)}</td>
+                    <td>{b.mean_actual.toFixed(2)}</td>
+                    <td style={{ color: Math.abs(b.gap) < 0.25 ? 'var(--green)' : Math.abs(b.gap) < 0.6 ? 'var(--accent)' : 'var(--red)' }}>
+                      {b.gap > 0 ? '+' : ''}{b.gap.toFixed(2)}
+                    </td>
+                    <td className="meta">{pct(b.haul_rate)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       <div className="card">
         <h3>Per Gameweek</h3>

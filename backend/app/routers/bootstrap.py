@@ -42,10 +42,23 @@ async def sync_histories(db: Session = Depends(get_db)):
 
 
 def _invalidate_model_cache():
-    """Clear cached models so next analytics request retrains on fresh data."""
+    """Clear cached models so next analytics request retrains on fresh data.
+    Also removes on-disk model pickles — a re-sync changes training data."""
     import app.routers.analytics as analytics
+    import glob, os
     analytics._cached_models = None
     analytics._cached_models_gw = None
+    analytics._cached_horizon = {}
+    analytics._cached_horizon_gw = None
+    analytics._cached_feature_rows = None
+    analytics._cached_feature_rows_gw = None
+    analytics._cached_all_xp = None
+    analytics._cached_all_xp_gw = None
+    try:
+        for f in glob.glob(os.path.join(analytics._MODELS_DIR, "*.pkl")):
+            os.remove(f)
+    except Exception:
+        pass
 
 
 @router.post("/api/sync/non-pl-fixtures")

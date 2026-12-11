@@ -110,6 +110,12 @@ class PlayerFixture(Base):
     expected_assists = Column(Float, nullable=True)
     expected_goal_involvements = Column(Float, nullable=True)
     expected_goals_conceded = Column(Float, nullable=True)
+    # ICT components (Opta per-match metrics) — within-starter quality signal.
+    # Scoring-rule-independent, so safe to pool across seasons.
+    influence = Column(Float, nullable=True)
+    creativity = Column(Float, nullable=True)
+    threat = Column(Float, nullable=True)
+    ict_index = Column(Float, nullable=True)
     starts = Column(Integer, default=0)
     selected = Column(Integer, nullable=True)
     defensive_contribution = Column(Integer, default=0)
@@ -118,6 +124,15 @@ class PlayerFixture(Base):
     # Phase 5-6: LiveFPL differential engine
     effective_ownership = Column(Float, nullable=True)
     differential_impact = Column(Float, nullable=True)
+
+
+class ManualTransfer(Base):
+    __tablename__ = "manual_transfers"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    manager_id = Column(Integer, nullable=False, index=True)
+    out_player_id = Column(Integer, nullable=False)
+    in_player_id = Column(Integer, nullable=False)
 
 
 class NonPLFixture(Base):
