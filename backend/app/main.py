@@ -1,9 +1,13 @@
 import asyncio
 import logging
+import mimetypes
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.routers import bootstrap
 from app.routers.analytics import router as analytics_router
@@ -83,6 +87,31 @@ app.include_router(bootstrap.router)
 app.include_router(analytics_router)
 app.include_router(advisor_router)
 
-@app.get("/")
-def root():
+
+@app.get("/health")
+def health():
     return {"status": "alive", "last_synced_gw": _last_synced_gw}
+
+
+# Serve the built frontend from this same origin (so a phone reaches both the app and
+# /api at one address). Mounted LAST so it never shadows the /api routers above.
+# Windows reads MIME types from the registry and often serves .js as text/plain, which
+# makes the page blank — register the types explicitly before mounting.
+mimetypes.add_type("application/javascript", ".js")
+mimetypes.add_type("application/javascript", ".mjs")
+mimetypes.add_type("application/manifest+json", ".webmanifest")
+
+_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+
+if _DIST.is_dir():
+    @app.get("/")
+    def _index():
+        # no-cache on index.html so the phone never holds an old index that points at
+        # hashed chunks a new build has deleted (the hashed assets themselves cache fine).
+        return FileResponse(_DIST / "index.html", headers={"Cache-Control": "no-cache"})
+
+    app.mount("/", StaticFiles(directory=str(_DIST), html=True), name="static")
+else:
+    @app.get("/")
+    def root():
+        return {"status": "alive", "last_synced_gw": _last_synced_gw, "dist": "missing"}

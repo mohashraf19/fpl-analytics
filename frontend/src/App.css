@@ -3674,8 +3674,20 @@ select:focus {
 .bench-row-active td { background: color-mix(in srgb, var(--accent) 7%, transparent); }
 
 /* ===== AI Advisor chat (step 4) ===== */
-.advisor { display: flex; flex-direction: column; height: calc(100vh - var(--topbar-h) - 48px); max-width: 860px; margin: 0 auto; }
-.advisor-head { padding: 4px 4px 12px; border-bottom: 1px solid var(--border); }
+/* dvh (not vh) so the mobile URL bar / keyboard don't push the input off-screen. */
+.advisor { display: flex; flex-direction: column; height: calc(100dvh - var(--topbar-h) - 48px); max-width: 860px; margin: 0 auto; }
+@media (max-width: 768px) {
+  /* leave room for the fixed bottom nav (~72px) so the input isn't hidden behind it */
+  .advisor { height: calc(100dvh - var(--topbar-h) - 88px); }
+}
+.advisor-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 4px 4px 12px; border-bottom: 1px solid var(--border); }
+.advisor-head-text { min-width: 0; }
+.advisor-clear { flex-shrink: 0; padding: 5px 12px; background: var(--bg-card); color: var(--text-sec); border: 1px solid var(--border); border-radius: var(--r-sm); font-size: 12px; cursor: pointer; transition: color .15s var(--ease), background .15s var(--ease); }
+.advisor-clear:hover:not(:disabled) { color: var(--text-h); background: var(--bg-raised); }
+.advisor-clear:disabled { opacity: .45; cursor: not-allowed; }
+
+/* Lazy chart loading placeholder (keeps layout stable while charts.jsx loads) */
+.chart-loading { display: flex; align-items: center; justify-content: center; min-height: 180px; color: var(--text-muted); font-size: 13px; }
 .advisor-title { display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 600; color: var(--text-h); }
 .advisor-title svg { color: var(--accent); }
 .advisor-sub { font-size: 12px; color: var(--text-muted); margin-top: 3px; }

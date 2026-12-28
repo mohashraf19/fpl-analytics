@@ -244,11 +244,14 @@ async def chat(db: Session, user_message: str, history: Optional[list[dict]] = N
     messages = [{"role": "system", "content": SYSTEM_PROMPT + "\n\n=== GROUNDED CONTEXT ===\n" + briefing}]
     if history:
         # Sanitise to {role, content} only — OpenAI-style providers (Groq) reject extra keys.
-        messages += [
+        # Cap to the most recent turns as a defensive backstop (the UI already sends a
+        # window): an unbounded history resent each turn would blow the per-minute token cap.
+        clean = [
             {"role": h["role"], "content": h.get("content", "")}
             for h in history
             if isinstance(h, dict) and h.get("role") in ("user", "assistant")
         ]
+        messages += clean[-8:]
     messages.append({"role": "user", "content": user_message})
 
     tool_calls_made: list[dict] = []

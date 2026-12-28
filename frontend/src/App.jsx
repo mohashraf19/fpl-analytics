@@ -1,12 +1,23 @@
-import { useState, useEffect, useMemo, useRef, useCallback, useLayoutEffect } from 'react'
-import { ScatterChart, Scatter, XAxis, YAxis, CartesianGrid, Tooltip as RTooltip, ResponsiveContainer, BarChart, Bar, Cell, LineChart, Line } from 'recharts'
+import { useState, useEffect, useMemo, useRef, useLayoutEffect, lazy, Suspense } from 'react'
 import { LayoutDashboard, Target, Crown, Users, Activity, TrendingUp, Zap, Radio, Grid3x3, User, ArrowLeftRight, Calendar, CalendarDays, BarChart3, ChevronLeft, ChevronRight, Menu, Sun, Moon, UserCircle, LogOut, Trophy, Gem, ClipboardList, Bolt, Shuffle, Link2, ChevronDown, ChevronUp, Crosshair, DollarSign, Shield, AlertTriangle, BarChart2, Percent, Search, X, Plus, Sparkles, Send } from 'lucide-react'
 import './App.css'
+import { POS_MAP, POS_COLORS, SHIRT_COLORS } from './constants'
+import { formatCost, formatRank, exportCSV, useSort, useToast, useIsMobile } from './lib'
+import MobileShell from './mobile/MobileShell'
 
-const API = 'http://localhost:8081/api'
-const POS_MAP = { 1: 'GK', 2: 'DEF', 3: 'MID', 4: 'FWD' }
-const POS_COLORS = { GK: '#d4a017', DEF: '#16a34a', MID: '#2563eb', FWD: '#dc2626' }
-const SHIRT_COLORS = { GK: '#d4a017', DEF: '#16a34a', MID: '#2563eb', FWD: '#dc2626' }
+// Charts live in their own module, lazy-loaded so Recharts stays out of the initial
+// bundle (see charts.jsx). Each renders only when its chart is shown, behind <Suspense>.
+const DifferentialScatter = lazy(() => import('./charts').then(m => ({ default: m.DifferentialScatter })))
+const BreakdownBarChart = lazy(() => import('./charts').then(m => ({ default: m.BreakdownBarChart })))
+const FormChart = lazy(() => import('./charts').then(m => ({ default: m.FormChart })))
+const RisersChart = lazy(() => import('./charts').then(m => ({ default: m.RisersChart })))
+const MomentumChart = lazy(() => import('./charts').then(m => ({ default: m.MomentumChart })))
+const CHART_FALLBACK = <div className="chart-container chart-loading">Loading chart…</div>
+
+// Same-origin: in dev, Vite proxies /api → 127.0.0.1:8081 (see vite.config); in prod the
+// FastAPI server serves this built app and /api from one origin. This is what lets the
+// phone reach the backend — a hardcoded localhost would resolve to the phone itself.
+const API = '/api'
 
 const SIGNAL_LABELS = {
   injured: 'Injured', doubtful: 'Doubtful', suspended: 'Suspended',
@@ -23,23 +34,12 @@ const NAV_ICONS = {
   advisor: Sparkles,
 }
 
-function formatCost(tenths) {
-  return `£${(tenths / 10).toFixed(1)}m`
-}
-
-function formatRank(n) {
-  if (n == null) return '-'
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`
-  return n.toLocaleString()
-}
-
 const TIPS = {
   xp: 'Model-predicted expected points for next fixture',
   differential_value: 'xP × (1 − ownership%) — high = rank-moving potential',
   captain_diff: '2×xP × (1 − ownership%) — captain differential impact',
-  captain_value: '2×xP + 3×P(haul) + 1.5×(1−own%) — composite captain score',
-  p_haul: 'Probability of a 5+ point return (haul)',
+  captain_value: '2×xP + 3×upside + 1.5×(1−own%) — composite captain score',
+  p_haul: 'Haul upside — 0–1 ranking score for a 5+ point return, not a calibrated probability',
   overperformance_p90: 'Goals + assists above expected per 90 minutes',
   value_signal: 'Whether player is overperforming or underperforming xG',
   adjusted_score: 'Riser score weighted by xP and minutes trend',
@@ -55,46 +55,6 @@ const TIPS = {
   'breakdown.defensive_contribution': 'Expected defensive bonus points',
   'breakdown.bonus': 'Expected bonus points',
   ownership: 'Percentage of FPL managers who own this player',
-}
-
-function useSort(defaultKey, defaultDir = 'desc') {
-  const [sortKey, setSortKey] = useState(defaultKey)
-  const [sortDir, setSortDir] = useState(defaultDir)
-
-  const toggle = (key) => {
-    if (sortKey === key) {
-      setSortDir(d => d === 'desc' ? 'asc' : 'desc')
-    } else {
-      setSortKey(key)
-      setSortDir('desc')
-    }
-  }
-
-  const setSort = (key, dir = 'desc') => {
-    setSortKey(key)
-    setSortDir(dir)
-  }
-
-  const sorted = (data, accessor) => {
-    const get = accessor || ((d, k) => {
-      const parts = k.split('.')
-      let v = d
-      for (const p of parts) v = v?.[p]
-      return v
-    })
-    return [...data].sort((a, b) => {
-      let va = get(a, sortKey), vb = get(b, sortKey)
-      if (typeof va === 'string') va = va.toLowerCase()
-      if (typeof vb === 'string') vb = vb.toLowerCase()
-      if (va == null) return 1
-      if (vb == null) return -1
-      if (va < vb) return sortDir === 'asc' ? -1 : 1
-      if (va > vb) return sortDir === 'asc' ? 1 : -1
-      return 0
-    })
-  }
-
-  return { sortKey, sortDir, toggle, setSort, sorted }
 }
 
 function SortTh({ label, field, sortKey, sortDir, onSort }) {
@@ -158,16 +118,6 @@ function AnimatedNumber({ value, decimals = 1, prefix = '', suffix = '' }) {
   return <>{prefix}{display.toFixed(decimals)}{suffix}</>
 }
 
-function useToast() {
-  const [toasts, setToasts] = useState([])
-  const show = useCallback((message, type = 'info') => {
-    const id = Date.now()
-    setToasts(t => [...t, { id, message, type }])
-    setTimeout(() => setToasts(t => t.filter(x => x.id !== id)), 3500)
-  }, [])
-  return { toasts, show }
-}
-
 function ToastContainer({ toasts }) {
   if (!toasts.length) return null
   return (
@@ -226,23 +176,6 @@ function ShirtSVG({ color }) {
       <path d="M12 13L9 20M36 13L39 20" stroke="rgba(0,0,0,0.1)" strokeWidth="0.5"/>
     </svg>
   )
-}
-
-function exportCSV(rows, columns, filename) {
-  const header = columns.map(c => c.label).join(',')
-  const body = rows.map(r =>
-    columns.map(c => {
-      const v = c.get(r)
-      return typeof v === 'string' && v.includes(',') ? `"${v}"` : v
-    }).join(',')
-  ).join('\n')
-  const blob = new Blob([header + '\n' + body], { type: 'text/csv' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  a.click()
-  URL.revokeObjectURL(url)
 }
 
 function CompareModal({ players, onClose }) {
@@ -387,9 +320,9 @@ function PlayerDetailModal({ player, onClose, allPlayers = [] }) {
             <span className="pd-stat-value">{(player.differential_value || 0).toFixed(2)}</span>
           </div>
           {player.p_haul != null && (
-            <div className="pd-stat">
-              <span className="pd-stat-label">P(Haul)</span>
-              <span className="pd-stat-value">{(player.p_haul * 100).toFixed(1)}%</span>
+            <div className="pd-stat" title="Relative haul-upside score (0–1) — a ranking score, not a probability">
+              <span className="pd-stat-label">Haul upside</span>
+              <span className="pd-stat-value">{player.p_haul.toFixed(2)}</span>
             </div>
           )}
         </div>
@@ -397,21 +330,9 @@ function PlayerDetailModal({ player, onClose, allPlayers = [] }) {
         {components.length > 0 && (
           <div className="pd-chart-section">
             <h4>xP Breakdown</h4>
-            <ResponsiveContainer width="100%" height={180}>
-              <BarChart data={components} layout="vertical" margin={{ left: 50, right: 20, top: 5, bottom: 5 }}>
-                <XAxis type="number" tick={{ fill: 'var(--text-muted)', fontSize: 11 }} axisLine={false} tickLine={false} />
-                <YAxis type="category" dataKey="label" tick={{ fill: 'var(--text)', fontSize: 12 }} axisLine={false} tickLine={false} width={50} />
-                <Bar dataKey="value" radius={[0, 4, 4, 0]} barSize={20}>
-                  {components.map((_, i) => (
-                    <Cell key={i} fill={barColors[i % barColors.length]} />
-                  ))}
-                </Bar>
-                <RTooltip
-                  contentStyle={{ background: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: 8, color: 'var(--text-h)', fontSize: 12 }}
-                  formatter={(v) => [v.toFixed(2), 'Points']}
-                />
-              </BarChart>
-            </ResponsiveContainer>
+            <Suspense fallback={<div className="chart-loading" style={{ height: 180 }}>Loading chart…</div>}>
+              <BreakdownBarChart components={components} barColors={barColors} />
+            </Suspense>
           </div>
         )}
 
@@ -452,7 +373,7 @@ function DashboardView({ xpData, captaincyData, risersData, allFixtures, current
         <div className="dash-card" onClick={() => onNavigate('captaincy')}>
           <span className="dash-card-label">Best Captain</span>
           <span className="dash-card-value">{topCaptain ? topCaptain.web_name : '—'}</span>
-          <span className="dash-card-sub">{topCaptain ? `${topCaptain.captain_value.toFixed(2)} CV · P(haul) ${(topCaptain.p_haul * 100).toFixed(0)}%` : 'Loading...'}</span>
+          <span className="dash-card-sub">{topCaptain ? `${topCaptain.captain_value.toFixed(2)} CV · upside ${(topCaptain.p_haul || 0).toFixed(2)}` : 'Loading...'}</span>
         </div>
         <div className="dash-card" onClick={() => onNavigate('xp')}>
           <span className="dash-card-label">Top Differential</span>
@@ -472,9 +393,9 @@ function DashboardView({ xpData, captaincyData, risersData, allFixtures, current
           <div className="dash-fixture-grid">
             {gwFixtures.map(f => (
               <div key={f.id} className="dash-fixture-chip">
-                <span className={`dash-fix-side fdr-${f.fdr_home || 3}`}>{f.team_h}</span>
+                <span className={`dash-fix-side fdr-${f.fdr_home || 3}`} title={`${f.team_h} difficulty ${f.fdr_home || 3} (${FDR_WORD[f.fdr_home || 3]})`}>{f.team_h}</span>
                 <span className="dash-fix-vs">{f.finished ? `${f.team_h_score}-${f.team_a_score}` : 'vs'}</span>
-                <span className={`dash-fix-side fdr-${f.fdr_away || 3}`}>{f.team_a}</span>
+                <span className={`dash-fix-side fdr-${f.fdr_away || 3}`} title={`${f.team_a} difficulty ${f.fdr_away || 3} (${FDR_WORD[f.fdr_away || 3]})`}>{f.team_a}</span>
               </div>
             ))}
           </div>
@@ -541,6 +462,7 @@ function App() {
   const [showAccountMenu, setShowAccountMenu] = useState(false)
   const [accountIdInput, setAccountIdInput] = useState(() => localStorage.getItem('fpl_manager_id') || '')
   const accountRef = useRef(null)
+  const isMobile = useIsMobile()
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme)
@@ -624,7 +546,8 @@ function App() {
       if (!r.ok) throw new Error(`${endpoint}: ${r.status} ${r.statusText}`)
       const data = await r.json()
       setter(data)
-      showToast(`${endpoint.replace(/-/g, ' ')} loaded`, 'success')
+      // Success toasts cover content on a small screen; keep them desktop-only.
+      if (!isMobile) showToast(`${endpoint.replace(/-/g, ' ')} loaded`, 'success')
     } catch (e) {
       console.error(e)
       setError(`Failed to load ${endpoint.replace(/-/g, ' ')}`)
@@ -736,6 +659,7 @@ function App() {
       setRankMoverData(data)
     } catch (e) {
       console.error(e)
+      setRankMoverData({ error: 'Could not load rank-mover — switch tabs and back to retry.' })
     }
     setLoading(false)
   }
@@ -784,7 +708,7 @@ function App() {
     if (tab === 'transfers' && managerId) fetchTransfers()
     if (tab === 'planner' && managerId) fetchPlanner()
     if (tab === 'chips' && !chipData && managerId) fetchChipStrategy()
-    if (tab === 'rankmover' && !rankMoverData && managerId) fetchRankMover()
+    if (tab === 'rankmover' && (!rankMoverData || rankMoverData.error) && managerId) fetchRankMover()
     if (tab === 'accuracy' && !accuracyData) fetchData('accuracy', setAccuracyData)
     if (tab === 'pricewatch' && !priceWatchData) fetchData('price-watch', setPriceWatchData)
     if (tab === 'ticker' && !fixtureTickerData) fetchData('fixture-ticker', setFixtureTickerData)
@@ -842,7 +766,9 @@ function App() {
     },
   ]
 
-  const [sidebarOpen, setSidebarOpen] = useState(true)
+  // Desktop: start expanded. Mobile (≤768px): start closed, or the off-canvas drawer
+  // covers the content on first load.
+  const [sidebarOpen, setSidebarOpen] = useState(() => typeof window === 'undefined' || window.innerWidth > 768)
 
   const positions = ['ALL', 'GK', 'DEF', 'MID', 'FWD']
 
@@ -855,6 +781,63 @@ function App() {
   }
 
   const currentSection = sections.find(s => s.items.some(i => i.id === tab))
+
+  // Single source of truth for which view the current tab shows. Used by the desktop
+  // layout below and, on phones, as the fallback for tabs that don't yet have a
+  // phone-native view (so the whole app keeps working while we migrate tab by tab).
+  const renderDesktopView = () => {
+    switch (tab) {
+      case 'dashboard':
+        return <DashboardView xpData={xpData} captaincyData={captaincyData} risersData={risersData} allFixtures={allFixtures} currentGw={currentGw} onNavigate={setTab} />
+      case 'xp': return <XPTable data={filterByPos(xpData)} />
+      case 'allfix': return <AllFixturesView fixtures={allFixtures} />
+      case 'fixtures': return <FixturesView fdr={fdrData} rankings={rankingsData} />
+      case 'form': return <FormTable data={filterByPos(formData)} />
+      case 'risers': return <RisersTable data={filterByPos(risersData)} />
+      case 'momentum': return <MomentumTable data={momentumData} />
+      case 'captaincy': return <CaptaincyView data={filterByPos(captaincyData)} />
+      case 'squad': return squadData ? <SquadView data={squadData} /> : null
+      case 'live': return <LiveGWView data={liveData} managerId={managerId} polling={livePolling} setPolling={setLivePolling} onFetch={fetchLiveTeam} />
+      case 'pickteam': return <PickTeamView data={pickTeamData} managerId={managerId} freeTransfers={freeTransfers} setFreeTransfers={setFreeTransfers} onFetch={fetchPickTeam} />
+      case 'myteam': return <MyTeamView data={myTeamData} managerId={managerId} onFetch={fetchMyTeam} />
+      case 'transfers': return <TransfersView data={transfersData} managerId={managerId} freeTransfers={freeTransfers} setFreeTransfers={setFreeTransfers} onFetch={fetchTransfers} />
+      case 'planner': return <PlannerView data={plannerData} managerId={managerId} freeTransfers={freeTransfers} setFreeTransfers={setFreeTransfers} horizon={plannerHorizon} setHorizon={setPlannerHorizon} onFetch={fetchPlanner} />
+      case 'chips': return <ChipStrategyView data={chipData} managerId={managerId} onFetch={fetchChipStrategy} />
+      case 'accuracy': return accuracyData ? <AccuracyView data={accuracyData} /> : null
+      case 'probabilities': return fixtureProbData ? <ProbabilitiesView data={fixtureProbData} /> : null
+      case 'ticker': return fixtureTickerData ? <FixtureTickerView data={fixtureTickerData} /> : null
+      case 'pricewatch': return priceWatchData ? <PriceWatchView data={priceWatchData} /> : null
+      case 'setpieces': return setPieceData ? <SetPieceView data={setPieceData} /> : null
+      case 'risk': return <PlayerRiskView data={playerRiskData} managerId={managerId} onFetch={() => {
+        setLoading(true)
+        fetch(`${API}/analytics/player-risk/${managerId}`).then(r => r.json()).then(setPlayerRiskData).catch(console.error).finally(() => setLoading(false))
+      }} />
+      case 'rankmover': return <RankMoverView data={rankMoverData} managerId={managerId} onFetch={fetchRankMover} />
+      case 'advisor': return <AdvisorChat key={managerId} managerId={managerId} />
+      default: return null
+    }
+  }
+
+  if (isMobile) {
+    const app = {
+      tab, setTab, sections, theme, setTheme, currentGw, managerId,
+      posFilter, setPosFilter, filterByPos,
+      managerProfile, accountIdInput, setAccountIdInput, linkAccount, unlinkAccount,
+      renderDesktopView,
+      // data for the mobile views (fetched by the per-tab dispatcher above)
+      xpData, captaincyData, risersData, formData, momentumData, allFixtures,
+      priceWatchData, setPieceData, playerRiskData, fixtureTickerData,
+      rankingsData, fdrData, fixtureProbData,
+      myTeamData, pickTeamData, squadData,
+      transfersData, plannerData, chipData, rankMoverData,
+    }
+    return (
+      <>
+        <MobileShell app={app} />
+        <ToastContainer toasts={toasts} />
+      </>
+    )
+  }
 
   return (
     <div className={`layout ${sidebarOpen ? '' : 'sidebar-is-collapsed'}`}>
@@ -974,9 +957,9 @@ function App() {
             <div className="ticker-scroll">
               {allFixtures.filter(f => f.event === currentGw).map(f => (
                 <span key={f.id} className="ticker-chip">
-                  <span className={`ticker-side fdr-${f.fdr_home || 3}`}>{f.team_h}</span>
+                  <span className={`ticker-side fdr-${f.fdr_home || 3}`} title={`${f.team_h} difficulty ${f.fdr_home || 3} (${FDR_WORD[f.fdr_home || 3]})`}>{f.team_h}</span>
                   <span className="ticker-vs">{f.finished ? `${f.team_h_score}-${f.team_a_score}` : 'vs'}</span>
-                  <span className={`ticker-side fdr-${f.fdr_away || 3}`}>{f.team_a}</span>
+                  <span className={`ticker-side fdr-${f.fdr_away || 3}`} title={`${f.team_a} difficulty ${f.fdr_away || 3} (${FDR_WORD[f.fdr_away || 3]})`}>{f.team_a}</span>
                 </span>
               ))}
             </div>
@@ -1022,83 +1005,7 @@ function App() {
           {loading && <SkeletonTable cols={['xp','captaincy','form','risers','momentum'].includes(tab) ? 8 : 5} />}
           {error && !loading && <ErrorCard message={error} onRetry={() => setError(null)} />}
 
-          {tab === 'dashboard' && (
-            <DashboardView
-              xpData={xpData}
-              captaincyData={captaincyData}
-              risersData={risersData}
-              allFixtures={allFixtures}
-              currentGw={currentGw}
-              onNavigate={setTab}
-            />
-          )}
-          {tab === 'xp' && <XPTable data={filterByPos(xpData)} />}
-          {tab === 'allfix' && <AllFixturesView fixtures={allFixtures} />}
-          {tab === 'fixtures' && <FixturesView fdr={fdrData} rankings={rankingsData} />}
-          {tab === 'form' && <FormTable data={filterByPos(formData)} />}
-          {tab === 'risers' && <RisersTable data={filterByPos(risersData)} />}
-          {tab === 'momentum' && <MomentumTable data={momentumData} />}
-          {tab === 'captaincy' && <CaptaincyView data={filterByPos(captaincyData)} />}
-          {tab === 'squad' && squadData && <SquadView data={squadData} />}
-          {tab === 'live' && (
-            <LiveGWView
-              data={liveData}
-              managerId={managerId}
-              polling={livePolling}
-              setPolling={setLivePolling}
-              onFetch={fetchLiveTeam}
-            />
-          )}
-          {tab === 'pickteam' && (
-            <PickTeamView
-              data={pickTeamData}
-              managerId={managerId}
-              freeTransfers={freeTransfers}
-              setFreeTransfers={setFreeTransfers}
-              onFetch={fetchPickTeam}
-            />
-          )}
-          {tab === 'myteam' && (
-            <MyTeamView
-              data={myTeamData}
-              managerId={managerId}
-              onFetch={fetchMyTeam}
-            />
-          )}
-          {tab === 'transfers' && (
-            <TransfersView
-              data={transfersData}
-              managerId={managerId}
-              freeTransfers={freeTransfers}
-              setFreeTransfers={setFreeTransfers}
-              onFetch={fetchTransfers}
-            />
-          )}
-          {tab === 'planner' && (
-            <PlannerView
-              data={plannerData}
-              managerId={managerId}
-              freeTransfers={freeTransfers}
-              setFreeTransfers={setFreeTransfers}
-              horizon={plannerHorizon}
-              setHorizon={setPlannerHorizon}
-              onFetch={fetchPlanner}
-            />
-          )}
-          {tab === 'chips' && (
-            <ChipStrategyView data={chipData} managerId={managerId} onFetch={fetchChipStrategy} />
-          )}
-          {tab === 'accuracy' && accuracyData && <AccuracyView data={accuracyData} />}
-          {tab === 'probabilities' && fixtureProbData && <ProbabilitiesView data={fixtureProbData} />}
-          {tab === 'ticker' && fixtureTickerData && <FixtureTickerView data={fixtureTickerData} />}
-          {tab === 'pricewatch' && priceWatchData && <PriceWatchView data={priceWatchData} />}
-          {tab === 'setpieces' && setPieceData && <SetPieceView data={setPieceData} />}
-          {tab === 'risk' && <PlayerRiskView data={playerRiskData} managerId={managerId} onFetch={() => {
-            setLoading(true)
-            fetch(`${API}/analytics/player-risk/${managerId}`).then(r => r.json()).then(setPlayerRiskData).catch(console.error).finally(() => setLoading(false))
-          }} />}
-          {tab === 'rankmover' && <RankMoverView data={rankMoverData} managerId={managerId} onFetch={fetchRankMover} />}
-          {tab === 'advisor' && <AdvisorChat managerId={managerId} />}
+          {renderDesktopView()}
         </main>
       </div>
       </div>
@@ -1136,9 +1043,15 @@ function ErrorCard({ message, onRetry }) {
   )
 }
 
+const FDR_WORD = { 1: 'very easy', 2: 'easy', 3: 'average', 4: 'hard', 5: 'very hard' }
+
 function FdrCell({ fdr, label }) {
+  const d = fdr || 3
+  // FDR difficulty is conveyed by colour; expose it as text to screen readers and on
+  // hover so it isn't colour-only (accessibility — fails for colour-blind users otherwise).
   return (
-    <td className={`fdr-cell fdr-${fdr || 3}`}>
+    <td className={`fdr-cell fdr-${d}`} title={`Difficulty ${d} (${FDR_WORD[d]})`}
+      aria-label={label ? `${label}, difficulty ${d} of 5` : `difficulty ${d} of 5`}>
       {label}
     </td>
   )
@@ -1233,7 +1146,7 @@ function AllFixturesView({ fixtures }) {
 
 function FixturesView({ fdr, rankings }) {
   const { sortKey, sortDir, toggle, sorted } = useSort('rank')
-  const S = (props) => <SortTh {...props} sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
+  const sortProps = { sortKey, sortDir, onSort: toggle }
   const [teamFilter, setTeamFilter] = useState('')
   const [fdrSortBy, setFdrSortBy] = useState('sum')
 
@@ -1325,13 +1238,13 @@ function FixturesView({ fdr, rankings }) {
       <table className="data-table">
         <thead>
           <tr>
-            <S label="#" field="rank" />
-            <S label="Team" field="short_name" />
-            <S label="Attack" field="attack_rating" />
-            <S label="Defence" field="defence_rating" />
-            <S label="Strength" field="strength_score" />
-            <S label="Form" field="form_score" />
-            <S label="MP" field="matches_played" />
+            <SortTh {...sortProps} label="#" field="rank" />
+            <SortTh {...sortProps} label="Team" field="short_name" />
+            <SortTh {...sortProps} label="Attack" field="attack_rating" />
+            <SortTh {...sortProps} label="Defence" field="defence_rating" />
+            <SortTh {...sortProps} label="Strength" field="strength_score" />
+            <SortTh {...sortProps} label="Form" field="form_score" />
+            <SortTh {...sortProps} label="MP" field="matches_played" />
           </tr>
         </thead>
         <tbody>
@@ -1425,56 +1338,6 @@ function PitchView({ squad, showCaptain = false, signalFilter = 'auto' }) {
   )
 }
 
-function DifferentialScatter({ data }) {
-  const chartData = data.slice(0, 80).map(p => ({
-    name: p.web_name,
-    xp: p.xp,
-    ownership: p.ownership,
-    diff: p.differential_value,
-    pos: p.position,
-  }))
-
-  return (
-    <div className="chart-container">
-      <h4 className="chart-title">xP vs Ownership — Differential Quadrant</h4>
-      <ResponsiveContainer width="100%" height={300}>
-        <ScatterChart margin={{ top: 10, right: 20, bottom: 10, left: 10 }}>
-          <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
-          <XAxis dataKey="ownership" name="Ownership" unit="%" tick={{ fill: 'var(--text-muted)', fontSize: 11 }} axisLine={{ stroke: 'var(--border)' }} />
-          <YAxis dataKey="xp" name="xP" tick={{ fill: 'var(--text-muted)', fontSize: 11 }} axisLine={{ stroke: 'var(--border)' }} />
-          <RTooltip
-            contentStyle={{ background: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: 8, color: 'var(--text-h)', fontSize: 12 }}
-            formatter={(v, name) => [typeof v === 'number' ? v.toFixed(2) : v, name]}
-            labelFormatter={() => ''}
-            content={({ payload }) => {
-              if (!payload?.length) return null
-              const d = payload[0]?.payload
-              if (!d) return null
-              return (
-                <div style={{ background: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: 8, padding: '8px 12px', color: 'var(--text-h)', fontSize: 12 }}>
-                  <div style={{ fontWeight: 500, marginBottom: 4 }}>{d.name}</div>
-                  <div>xP: {d.xp.toFixed(2)} · Own: {d.ownership.toFixed(1)}%</div>
-                  <div style={{ color: 'var(--green)' }}>Diff: {d.diff.toFixed(2)}</div>
-                </div>
-              )
-            }}
-          />
-          <Scatter data={chartData.filter(d => d.pos === 'GK')} fill={POS_COLORS.GK} name="GK" opacity={0.8} />
-          <Scatter data={chartData.filter(d => d.pos === 'DEF')} fill={POS_COLORS.DEF} name="DEF" opacity={0.8} />
-          <Scatter data={chartData.filter(d => d.pos === 'MID')} fill={POS_COLORS.MID} name="MID" opacity={0.8} />
-          <Scatter data={chartData.filter(d => d.pos === 'FWD')} fill={POS_COLORS.FWD} name="FWD" opacity={0.8} />
-        </ScatterChart>
-      </ResponsiveContainer>
-      <div className="chart-legend">
-        {Object.entries(POS_COLORS).map(([pos, color]) => (
-          <span key={pos} className="legend-item"><span className="legend-dot" style={{ background: color }} />{pos}</span>
-        ))}
-        <span className="legend-hint">Top-left = high xP, low ownership = best differentials</span>
-      </div>
-    </div>
-  )
-}
-
 // Floor · expected · ceiling from the points distribution. The marker sits on the
 // distribution's OWN mean (breakdown.dist_mean) — the true centre of floor..ceiling.
 // Note: dist_mean != the served/blended ranking value (row.xp) for GK/DEF, and !=
@@ -1539,7 +1402,7 @@ function XPTable({ data }) {
   }, [data, search])
 
   const rows = sorted(filtered, accessor).slice(0, 50)
-  const S = (props) => <SortTh {...props} sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
+  const sortProps = { sortKey, sortDir, onSort: toggle }
 
   // Shared domain so every row's Range bar is visually comparable. Computed from the
   // whole dataset (not the visible/sorted slice) so the scale is stable across sorting,
@@ -1615,7 +1478,7 @@ function XPTable({ data }) {
         The headline <strong>xP</strong> is the served ranking value — equal to the mean for MID/FWD, blended toward recent form for GK/DEF.
       </p>
 
-      {showChart && <DifferentialScatter data={filtered} />}
+      {showChart && <Suspense fallback={CHART_FALLBACK}><DifferentialScatter data={filtered} /></Suspense>}
 
       <div className="table-scroll">
         <table className="data-table sticky-header">
@@ -1623,22 +1486,22 @@ function XPTable({ data }) {
             <tr>
               <th className="th-check"></th>
               <th>#</th>
-              <S label="Player" field="web_name" />
-              <S label="Pos" field="position" />
-              <S label="Team" field="team" />
-              <S label="Opp" field="opponent" />
-              <S label="Cost" field="now_cost" />
-              <S label="Own%" field="ownership" />
-              <S label="xP" field="xp" />
-              <S label="Range" field="breakdown.dist_mean" />
-              <S label="Upside" field="breakdown.p_haul" />
-              <S label="Diff Val" field="differential_value" />
-              <S label="Mins" field="breakdown.minutes" />
-              <S label="Goals" field="breakdown.goals" />
-              <S label="Assists" field="breakdown.assists" />
-              <S label="CS" field="breakdown.clean_sheet" />
-              <S label="DefCon" field="breakdown.defensive_contribution" />
-              <S label="Bonus" field="breakdown.bonus" />
+              <SortTh {...sortProps} label="Player" field="web_name" />
+              <SortTh {...sortProps} label="Pos" field="position" />
+              <SortTh {...sortProps} label="Team" field="team" />
+              <SortTh {...sortProps} label="Opp" field="opponent" />
+              <SortTh {...sortProps} label="Cost" field="now_cost" />
+              <SortTh {...sortProps} label="Own%" field="ownership" />
+              <SortTh {...sortProps} label="xP" field="xp" />
+              <SortTh {...sortProps} label="Range" field="breakdown.dist_mean" />
+              <SortTh {...sortProps} label="Upside" field="breakdown.p_haul" />
+              <SortTh {...sortProps} label="Diff Val" field="differential_value" />
+              <SortTh {...sortProps} label="Mins" field="breakdown.minutes" />
+              <SortTh {...sortProps} label="Goals" field="breakdown.goals" />
+              <SortTh {...sortProps} label="Assists" field="breakdown.assists" />
+              <SortTh {...sortProps} label="CS" field="breakdown.clean_sheet" />
+              <SortTh {...sortProps} label="DefCon" field="breakdown.defensive_contribution" />
+              <SortTh {...sortProps} label="Bonus" field="breakdown.bonus" />
             </tr>
           </thead>
           <tbody>
@@ -1683,7 +1546,7 @@ function FormTable({ data }) {
 
   const filtered = data.filter(d => d.element_type !== 1)
   const rows = sorted(filtered).slice(0, 50)
-  const S = (props) => <SortTh {...props} sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
+  const sortProps = { sortKey, sortDir, onSort: toggle }
 
   if (!data.length) return <EmptyState icon="—" title="No form data" message="Adjust filters or wait for enough fixtures to calculate form vs luck." />
 
@@ -1705,37 +1568,9 @@ function FormTable({ data }) {
       </div>
 
       {showChart && (
-        <div className="chart-container">
-          <h4 className="chart-title">Form vs Luck — Overperformance per 90 vs xP</h4>
-          <ResponsiveContainer width="100%" height={300}>
-            <ScatterChart margin={{ top: 10, right: 20, bottom: 10, left: 10 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
-              <XAxis dataKey="overperformance" name="Over/90" tick={{ fill: 'var(--text-muted)', fontSize: 11 }} axisLine={{ stroke: 'var(--border)' }} />
-              <YAxis dataKey="xp" name="xP" tick={{ fill: 'var(--text-muted)', fontSize: 11 }} axisLine={{ stroke: 'var(--border)' }} />
-              <RTooltip content={({ payload }) => {
-                if (!payload?.length) return null
-                const d = payload[0]?.payload
-                if (!d) return null
-                return (
-                  <div style={{ background: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: 8, padding: '8px 12px', color: 'var(--text-h)', fontSize: 12 }}>
-                    <div style={{ fontWeight: 600 }}>{d.name} ({d.pos})</div>
-                    <div>Over/90: {d.overperformance > 0 ? '+' : ''}{d.overperformance.toFixed(3)}</div>
-                    <div>xP: {d.xp.toFixed(2)}</div>
-                  </div>
-                )
-              }} />
-              <Scatter data={chartData.filter(d => d.pos === 'DEF')} fill={POS_COLORS.DEF} name="DEF" opacity={0.8} />
-              <Scatter data={chartData.filter(d => d.pos === 'MID')} fill={POS_COLORS.MID} name="MID" opacity={0.8} />
-              <Scatter data={chartData.filter(d => d.pos === 'FWD')} fill={POS_COLORS.FWD} name="FWD" opacity={0.8} />
-            </ScatterChart>
-          </ResponsiveContainer>
-          <div className="chart-legend">
-            {['DEF','MID','FWD'].map(pos => (
-              <span key={pos} className="legend-item"><span className="legend-dot" style={{ background: POS_COLORS[pos] }} />{pos}</span>
-            ))}
-            <span className="legend-hint">Right = overperforming (regression risk), Left = underperforming (upside)</span>
-          </div>
-        </div>
+        <Suspense fallback={CHART_FALLBACK}>
+          <FormChart data={chartData} />
+        </Suspense>
       )}
 
       {flagged.length > 0 && (
@@ -1748,15 +1583,15 @@ function FormTable({ data }) {
         <table className="data-table">
           <thead>
             <tr>
-              <S label="Player" field="web_name" />
-              <S label="Pos" field="element_type" />
-              <S label="Goals" field="actual_goals" />
-              <S label="xG" field="xg" />
-              <S label="Assists" field="actual_assists" />
-              <S label="xA" field="xa" />
-              <S label="Over/90" field="overperformance_p90" />
-              <S label="xP" field="xp" />
-              <S label="Value" field="value_signal" />
+              <SortTh {...sortProps} label="Player" field="web_name" />
+              <SortTh {...sortProps} label="Pos" field="element_type" />
+              <SortTh {...sortProps} label="Goals" field="actual_goals" />
+              <SortTh {...sortProps} label="xG" field="xg" />
+              <SortTh {...sortProps} label="Assists" field="actual_assists" />
+              <SortTh {...sortProps} label="xA" field="xa" />
+              <SortTh {...sortProps} label="Over/90" field="overperformance_p90" />
+              <SortTh {...sortProps} label="xP" field="xp" />
+              <SortTh {...sortProps} label="Value" field="value_signal" />
             </tr>
           </thead>
           <tbody>
@@ -1786,7 +1621,7 @@ function RisersTable({ data }) {
   const { sortKey, sortDir, toggle, sorted } = useSort('adjusted_score')
   const [showChart, setShowChart] = useState(false)
   const rows = sorted(data).slice(0, 50)
-  const S = (props) => <SortTh {...props} sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
+  const sortProps = { sortKey, sortDir, onSort: toggle }
 
   if (!data.length) return <EmptyState icon="—" title="No risers data" message="Adjust filters or wait for enough gameweeks to detect rising players." />
 
@@ -1806,25 +1641,9 @@ function RisersTable({ data }) {
       </div>
 
       {showChart && (
-        <div className="chart-container">
-          <h4 className="chart-title">Top 15 Risers — Adjusted Score</h4>
-          <ResponsiveContainer width="100%" height={320}>
-            <BarChart data={riserChartData} layout="vertical" margin={{ left: 80, right: 20, top: 5, bottom: 5 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
-              <XAxis type="number" tick={{ fill: 'var(--text-muted)', fontSize: 11 }} axisLine={false} tickLine={false} />
-              <YAxis type="category" dataKey="name" tick={{ fill: 'var(--text)', fontSize: 11 }} axisLine={false} tickLine={false} width={80} />
-              <Bar dataKey="score" radius={[0, 4, 4, 0]} barSize={16}>
-                {riserChartData.map((d, i) => (
-                  <Cell key={i} fill={d.signal === 'rising' ? '#00d68f' : d.signal === 'falling' ? '#ff6b6b' : '#5c6478'} />
-                ))}
-              </Bar>
-              <RTooltip
-                contentStyle={{ background: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: 8, color: 'var(--text-h)', fontSize: 12 }}
-                formatter={(v) => [v.toFixed(4), 'Adj Score']}
-              />
-            </BarChart>
-          </ResponsiveContainer>
-        </div>
+        <Suspense fallback={CHART_FALLBACK}>
+          <RisersChart data={riserChartData} />
+        </Suspense>
       )}
 
       {hotRisers.length > 0 && (
@@ -1837,15 +1656,15 @@ function RisersTable({ data }) {
         <table className="data-table">
           <thead>
         <tr>
-          <S label="Player" field="web_name" />
-          <S label="Pos" field="element_type" />
-          <S label="Mins delta" field="minutes_delta" />
-          <S label="Start rate delta" field="start_rate_delta" />
-          <S label="xGI delta" field="xgi_delta" />
-          <S label="Raw" field="riser_score" />
-          <S label="xP" field="xp" />
-          <S label="Adj Score" field="adjusted_score" />
-          <S label="Signal" field="signal" />
+          <SortTh {...sortProps} label="Player" field="web_name" />
+          <SortTh {...sortProps} label="Pos" field="element_type" />
+          <SortTh {...sortProps} label="Mins delta" field="minutes_delta" />
+          <SortTh {...sortProps} label="Start rate delta" field="start_rate_delta" />
+          <SortTh {...sortProps} label="xGI delta" field="xgi_delta" />
+          <SortTh {...sortProps} label="Raw" field="riser_score" />
+          <SortTh {...sortProps} label="xP" field="xp" />
+          <SortTh {...sortProps} label="Adj Score" field="adjusted_score" />
+          <SortTh {...sortProps} label="Signal" field="signal" />
         </tr>
       </thead>
       <tbody>
@@ -1883,7 +1702,7 @@ function MomentumTable({ data }) {
   const { sortKey, sortDir, toggle, sorted } = useSort('overall_momentum')
   const [showChart, setShowChart] = useState(false)
   const rows = sorted(data)
-  const S = (props) => <SortTh {...props} sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
+  const sortProps = { sortKey, sortDir, onSort: toggle }
 
   if (!data.length) return <EmptyState icon="—" title="No momentum data" message="Team momentum is calculated from recent xG data." />
 
@@ -1904,42 +1723,24 @@ function MomentumTable({ data }) {
       </div>
 
       {showChart && (
-        <div className="chart-container">
-          <h4 className="chart-title">Team Momentum — Attack vs Defence</h4>
-          <ResponsiveContainer width="100%" height={Math.max(400, momChartData.length * 28)}>
-            <BarChart data={momChartData} layout="vertical" margin={{ left: 50, right: 20, top: 5, bottom: 5 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
-              <XAxis type="number" tick={{ fill: 'var(--text-muted)', fontSize: 11 }} axisLine={false} tickLine={false} />
-              <YAxis type="category" dataKey="name" tick={{ fill: 'var(--text)', fontSize: 11 }} axisLine={false} tickLine={false} width={50} />
-              <Bar dataKey="attack" fill="#ff6b6b" name="Attack" barSize={10} radius={[0, 4, 4, 0]} />
-              <Bar dataKey="defence" fill="#4dabf7" name="Defence" barSize={10} radius={[0, 4, 4, 0]} />
-              <RTooltip
-                contentStyle={{ background: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: 8, color: 'var(--text-h)', fontSize: 12 }}
-                formatter={(v, name) => [(v > 0 ? '+' : '') + v.toFixed(3), name]}
-              />
-            </BarChart>
-          </ResponsiveContainer>
-          <div className="chart-legend">
-            <span className="legend-item"><span className="legend-dot" style={{ background: '#ff6b6b' }} />Attack</span>
-            <span className="legend-item"><span className="legend-dot" style={{ background: '#4dabf7' }} />Defence</span>
-            <span className="legend-hint">Positive = improving vs season average</span>
-          </div>
-        </div>
+        <Suspense fallback={CHART_FALLBACK}>
+          <MomentumChart data={momChartData} />
+        </Suspense>
       )}
 
     <div className="table-scroll">
     <table className="data-table">
       <thead>
         <tr>
-          <S label="Team" field="team_name" />
-          <S label="Szn xGF" field="season_xgf" />
-          <S label="Recent xGF" field="recent_xgf" />
-          <S label="Atk Mom" field="attack_momentum" />
-          <S label="Szn xGA" field="season_xga" />
-          <S label="Recent xGA" field="recent_xga" />
-          <S label="Def Mom" field="defence_momentum" />
-          <S label="Overall" field="overall_momentum" />
-          <S label="Signal" field="signal" />
+          <SortTh {...sortProps} label="Team" field="team_name" />
+          <SortTh {...sortProps} label="Szn xGF" field="season_xgf" />
+          <SortTh {...sortProps} label="Recent xGF" field="recent_xgf" />
+          <SortTh {...sortProps} label="Atk Mom" field="attack_momentum" />
+          <SortTh {...sortProps} label="Szn xGA" field="season_xga" />
+          <SortTh {...sortProps} label="Recent xGA" field="recent_xga" />
+          <SortTh {...sortProps} label="Def Mom" field="defence_momentum" />
+          <SortTh {...sortProps} label="Overall" field="overall_momentum" />
+          <SortTh {...sortProps} label="Signal" field="signal" />
         </tr>
       </thead>
       <tbody>
@@ -2562,7 +2363,7 @@ function CaptaincyView({ data }) {
   }, [data, search])
 
   const rows = sorted(filtered)
-  const S = (props) => <SortTh {...props} sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
+  const sortProps = { sortKey, sortDir, onSort: toggle }
 
   if (!data.length) return <EmptyState icon="—" title="Loading captaincy picks" message="Computing haul probabilities and captain values..." />
 
@@ -2573,13 +2374,13 @@ function CaptaincyView({ data }) {
     { label: 'Own%', get: p => (p.ownership || 0).toFixed(1) },
     { label: 'xP', get: p => p.xp.toFixed(2) },
     { label: 'Capt Value', get: p => p.captain_value.toFixed(2) },
-    { label: 'P(Haul)', get: p => (p.p_haul * 100).toFixed(1) },
+    { label: 'Haul upside', get: p => (p.p_haul || 0).toFixed(2) },
   ]
 
   return (
     <div>
       <p className="captaincy-explainer">
-        Captain Value = 2×xP + 3×P(haul) + 1.5×(1 − ownership%). Diff Val = xP × (1 − own%). High diff = rank-moving potential.
+        Captain Value = 2×xP + 3×upside + 1.5×(1 − ownership%). Diff Val = xP × (1 − own%). High diff = rank-moving potential. Haul upside is a 0–1 ranking score, not a calibrated probability.
       </p>
       <div className="view-toolbar">
         <SearchInput value={search} onChange={setSearch} />
@@ -2592,17 +2393,17 @@ function CaptaincyView({ data }) {
           <thead>
             <tr>
               <th>#</th>
-              <S label="Player" field="web_name" />
-              <S label="Pos" field="position" />
-              <S label="Team" field="team" />
-              <S label="Opp" field="opponent" />
-              <S label="Own%" field="ownership" />
-              <S label="xP" field="xp" />
-              <S label="Diff Val" field="differential_value" />
-              <S label="2×xP" field="captain_xp" />
-              <S label="Capt Diff" field="captain_diff" />
-              <S label="P(Haul)" field="p_haul" />
-              <S label="Capt Value" field="captain_value" />
+              <SortTh {...sortProps} label="Player" field="web_name" />
+              <SortTh {...sortProps} label="Pos" field="position" />
+              <SortTh {...sortProps} label="Team" field="team" />
+              <SortTh {...sortProps} label="Opp" field="opponent" />
+              <SortTh {...sortProps} label="Own%" field="ownership" />
+              <SortTh {...sortProps} label="xP" field="xp" />
+              <SortTh {...sortProps} label="Diff Val" field="differential_value" />
+              <SortTh {...sortProps} label="2×xP" field="captain_xp" />
+              <SortTh {...sortProps} label="Capt Diff" field="captain_diff" />
+              <SortTh {...sortProps} label="Upside" field="p_haul" />
+              <SortTh {...sortProps} label="Capt Value" field="captain_value" />
             </tr>
           </thead>
           <tbody>
@@ -2620,8 +2421,9 @@ function CaptaincyView({ data }) {
                 <td className={p.differential_value >= 3 ? 'diff-high' : p.differential_value >= 1.5 ? 'diff-mid' : ''}>{(p.differential_value || 0).toFixed(2)}</td>
                 <td>{p.captain_xp.toFixed(2)}</td>
                 <td className={p.captain_diff >= 5 ? 'diff-high' : p.captain_diff >= 2.5 ? 'diff-mid' : ''}>{(p.captain_diff || 0).toFixed(2)}</td>
-                <td className={p.p_haul >= 0.25 ? 'haul-high' : p.p_haul >= 0.15 ? 'haul-mid' : ''}>
-                  {(p.p_haul * 100).toFixed(1)}%
+                <td className={p.p_haul >= 0.25 ? 'haul-high' : p.p_haul >= 0.15 ? 'haul-mid' : ''}
+                    title="Haul upside: 0–1 ranking score, not a calibrated probability">
+                  {(p.p_haul || 0).toFixed(2)}
                 </td>
                 <td className="captain-value">{p.captain_value.toFixed(2)}</td>
               </tr>
@@ -2871,6 +2673,11 @@ const CHIP_ICON_MAP = {
   wildcard_2: Shuffle,
 }
 
+function ChipIcon({ chip, size = 16 }) {
+  const Icon = CHIP_ICON_MAP[chip] || Target
+  return <Icon size={size} strokeWidth={1.5} />
+}
+
 function MiniPitch({ xi, bench, captain, showBench = false }) {
   if (!xi || xi.length === 0) return null
   const byPos = { GK: [], DEF: [], MID: [], FWD: [] }
@@ -3038,11 +2845,6 @@ function ChipStrategyView({ data, managerId, onFetch }) {
   if (!managerId) return <div className="view"><p className="no-manager-msg">Link your FPL account in the top-right menu to view chip strategy.</p></div>
   if (!data) return <div className="view"><p className="no-manager-msg">Loading chip strategy...</p></div>
   if (data.error) return <div className="view"><div className="error-msg">{data.error}</div></div>
-
-  const ChipIcon = ({ chip, size = 16 }) => {
-    const Icon = CHIP_ICON_MAP[chip] || Target
-    return <Icon size={size} strokeWidth={1.5} />
-  }
 
   const toggleSection = (chipKey, section) => {
     const key = `${chipKey}-${section}`
@@ -3997,12 +3799,32 @@ function RankMoverView({ data, managerId, onFetch }) {
   )
 }
 
+// How many prior messages to replay to the model each turn. The full thread is kept
+// and shown; only this recent window is sent, so a long chat doesn't resend everything
+// and burn the Groq per-minute token budget (TPM). 6 = three back-and-forth exchanges.
+const ADVISOR_HISTORY_WINDOW = 6
+
 function AdvisorChat({ managerId }) {
-  const [messages, setMessages] = useState([])   // {role:'user'|'assistant', content, tools?, error?}
+  // Persist the thread per manager so it survives tab switches and page reloads
+  // (the component unmounts when you leave the tab; local state alone would be lost).
+  const storageKey = `advisor_chat_${managerId || 'default'}`
+  const [messages, setMessages] = useState(() => {
+    try { const s = localStorage.getItem(storageKey); return s ? JSON.parse(s) : [] }
+    catch { return [] }
+  })
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
   const [meta, setMeta] = useState(null)          // {provider, model} from the last reply
   const scrollRef = useRef(null)
+
+  useEffect(() => {
+    try { localStorage.setItem(storageKey, JSON.stringify(messages)) } catch { /* quota/private mode */ }
+  }, [messages, storageKey])
+
+  const clearChat = () => {
+    setMessages([])
+    try { localStorage.removeItem(storageKey) } catch { /* ignore */ }
+  }
 
   const SUGGESTIONS = [
     'Who should I captain this week, and why?',
@@ -4022,6 +3844,7 @@ function AdvisorChat({ managerId }) {
     const history = messages
       .filter(m => !m.error)
       .map(m => ({ role: m.role, content: m.content }))
+      .slice(-ADVISOR_HISTORY_WINDOW)
     const next = [...messages, { role: 'user', content: msg }]
     setMessages(next)
     setBusy(true)
@@ -4049,14 +3872,21 @@ function AdvisorChat({ managerId }) {
   return (
     <div className="advisor">
       <div className="advisor-head">
-        <div className="advisor-title"><Sparkles size={16} strokeWidth={1.5} /> AI Advisor</div>
-        <div className="advisor-sub">
-          {meta
-            ? (meta.provider === 'groq'
-                ? `Grounded in your xP model · ${meta.model} via Groq`
-                : `Grounded in your xP model · local ${meta.model} (slow on CPU)`)
-            : 'Grounded in your xP model · for the upcoming gameweek'}
+        <div className="advisor-head-text">
+          <div className="advisor-title"><Sparkles size={16} strokeWidth={1.5} /> AI Advisor</div>
+          <div className="advisor-sub">
+            {meta
+              ? (meta.provider === 'groq'
+                  ? `Grounded in your xP model · ${meta.model} via Groq`
+                  : `Grounded in your xP model · local ${meta.model} (slow on CPU)`)
+              : 'Grounded in your xP model · for the upcoming gameweek'}
+          </div>
         </div>
+        {messages.length > 0 && (
+          <button className="advisor-clear" onClick={clearChat} disabled={busy} title="Clear this conversation">
+            Clear
+          </button>
+        )}
       </div>
 
       <div className="advisor-thread" ref={scrollRef}>
