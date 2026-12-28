@@ -3705,3 +3705,30 @@ select:focus {
 .advisor-send { display: flex; align-items: center; justify-content: center; width: 42px; height: 42px; border: none; border-radius: var(--r-md); background: var(--accent); color: #fff; cursor: pointer; transition: background .15s var(--ease); flex-shrink: 0; }
 .advisor-send:hover:not(:disabled) { background: var(--accent-hover); }
 .advisor-send:disabled { opacity: .45; cursor: not-allowed; }
+
+/* ── xP distribution surfacing (XPTable) ───────────────────────── */
+
+/* Rank-by segmented control */
+.rank-toggle { display: inline-flex; align-items: center; gap: 2px; padding: 2px; background: var(--bg-raised); border: 1px solid var(--border); border-radius: var(--r-sm); }
+.rank-toggle-label { font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: .04em; padding: 0 6px 0 4px; }
+.rank-toggle button { padding: 5px 11px; border: none; background: transparent; color: var(--text-sec); font-size: 13px; border-radius: 6px; cursor: pointer; transition: color .15s var(--ease), background .15s var(--ease); }
+.rank-toggle button:hover { color: var(--text-h); }
+.rank-toggle button.active { background: var(--accent-dim); color: var(--accent); font-weight: 500; }
+
+/* Range bar: floor · expected · ceiling */
+.td-dist { min-width: 150px; }
+.dist-bar { display: flex; align-items: center; gap: 7px; }
+.dist-bar .dist-end { font-family: 'JetBrains Mono', monospace; font-size: 11px; color: var(--text-muted); min-width: 26px; }
+.dist-bar .dist-end:first-child { text-align: right; }
+.dist-track { position: relative; flex: 1; height: 7px; min-width: 60px; background: var(--bg-raised); border-radius: 4px; }
+.dist-range { position: absolute; top: 0; height: 100%; background: var(--accent-dim); border: 1px solid var(--accent); border-radius: 4px; box-sizing: border-box; }
+.dist-marker { position: absolute; top: 50%; width: 9px; height: 9px; margin-left: -4.5px; background: var(--accent); border: 1.5px solid var(--bg-card); border-radius: 50%; transform: translateY(-50%); }
+
+/* Upside bar: relative haul score, NOT a probability */
+.td-upside { min-width: 92px; }
+.upside-bar { position: relative; height: 16px; background: var(--bg-raised); border-radius: 4px; overflow: hidden; }
+.upside-fill { position: absolute; top: 0; left: 0; height: 100%; border-radius: 4px; transition: width .3s var(--ease); }
+.upside-bar.tone-lo .upside-fill { background: var(--text-muted); }
+.upside-bar.tone-mid .upside-fill { background: var(--accent); }
+.upside-bar.tone-hi .upside-fill { background: var(--green); }
+.upside-val { position: absolute; top: 0; right: 6px; line-height: 16px; font-family: 'JetBrains Mono', monospace; font-size: 10.5px; color: var(--text-h); }

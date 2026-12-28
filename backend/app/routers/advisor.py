@@ -1,6 +1,6 @@
 """Advisor chatbot endpoints (Phase B). Thin router — logic lives in services.
 
-- POST /api/advisor/chat        : one advisor turn (local Ollama model, grounded)
+- POST /api/advisor/chat        : one advisor turn (Groq if keyed, else local Ollama; grounded)
 - GET/POST /api/advisor/manager-id : read / set the saved target FPL entry id
 - GET  /api/advisor/context     : the raw step-2 grounded advice context (for the UI)
 """
@@ -29,12 +29,14 @@ class ChatOut(BaseModel):
     tool_calls: list[dict] = []
     context_gw: Optional[int] = None
     error: Optional[str] = None
+    provider: Optional[str] = None
+    model: Optional[str] = None
 
 
 @router.post("/chat", response_model=ChatOut)
 async def chat(body: ChatIn, db: Session = Depends(get_db)) -> ChatOut:
     result = await advisor_chat.chat(db, body.message, body.history)
-    return ChatOut(**result)
+    return ChatOut(provider=advisor_chat.PROVIDER, model=advisor_chat.ACTIVE_MODEL, **result)
 
 
 class ManagerIdIn(BaseModel):

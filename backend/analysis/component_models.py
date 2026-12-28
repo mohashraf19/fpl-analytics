@@ -1456,7 +1456,8 @@ def predict_xp_with_models(
             # Attach distributional outputs (native P(haul), ceiling, variance)
             # so captaincy/differential endpoints can rank on upside.
             xp = {**xp, "p_haul": dist["p_haul"], "ceiling": dist["ceiling"],
-                  "floor": dist["floor"], "pred_std": dist["std"]}
+                  "floor": dist["floor"], "pred_std": dist["std"],
+                  "dist_mean": dist["mean"]}
             player_breakdowns[pid] = xp
 
     if collect_pmfs:

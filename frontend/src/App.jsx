@@ -70,6 +70,11 @@ function useSort(defaultKey, defaultDir = 'desc') {
     }
   }
 
+  const setSort = (key, dir = 'desc') => {
+    setSortKey(key)
+    setSortDir(dir)
+  }
+
   const sorted = (data, accessor) => {
     const get = accessor || ((d, k) => {
       const parts = k.split('.')
@@ -89,7 +94,7 @@ function useSort(defaultKey, defaultDir = 'desc') {
     })
   }
 
-  return { sortKey, sortDir, toggle, sorted }
+  return { sortKey, sortDir, toggle, setSort, sorted }
 }
 
 function SortTh({ label, field, sortKey, sortDir, onSort }) {
@@ -1470,8 +1475,52 @@ function DifferentialScatter({ data }) {
   )
 }
 
+// Floor · expected · ceiling from the points distribution. The marker sits on the
+// distribution's OWN mean (breakdown.dist_mean) — the true centre of floor..ceiling.
+// Note: dist_mean != the served/blended ranking value (row.xp) for GK/DEF, and !=
+// the component-composed total_xp; for MID/FWD served xp == dist_mean exactly.
+// floor/ceiling are percentile points, so for doubtful/benched players the mean can
+// sit just outside a band that has collapsed toward 0 — the marker clamps to track.
+function DistBar({ floor, mean, ceiling, max }) {
+  const lo = Math.max(0, floor ?? 0)
+  const hi = Math.max(lo, ceiling ?? 0)
+  const m = mean ?? 0
+  const at = (v) => Math.max(0, Math.min(100, (v / max) * 100))
+  const left = at(lo)
+  const width = Math.max(1.5, at(hi) - left)
+  return (
+    <div className="dist-bar" role="img"
+      aria-label={`floor ${lo.toFixed(1)}, expected ${m.toFixed(1)}, ceiling ${hi.toFixed(1)}`}
+      title={`Floor ${lo.toFixed(1)}  ·  Expected ${m.toFixed(1)}  ·  Ceiling ${hi.toFixed(1)}`}>
+      <span className="dist-end">{lo.toFixed(1)}</span>
+      <span className="dist-track">
+        <span className="dist-range" style={{ left: `${left}%`, width: `${width}%` }} />
+        <span className="dist-marker" style={{ left: `${at(m)}%` }} />
+      </span>
+      <span className="dist-end">{hi.toFixed(1)}</span>
+    </div>
+  )
+}
+
+// p_haul is a relative UPSIDE RANKING SCORE (0–1), NOT a calibrated probability —
+// its face-value calibration is unverified (see advisor_tools.py). The bar length is
+// a relative visual only; it is never labelled as a percentage.
+function UpsideBar({ value }) {
+  const v = value ?? 0
+  const len = Math.max(0, Math.min(100, v * 100))
+  const tone = v >= 0.5 ? 'hi' : v >= 0.25 ? 'mid' : 'lo'
+  return (
+    <div className={`upside-bar tone-${tone}`} role="img"
+      aria-label={`upside score ${v.toFixed(2)} of 1`}
+      title={`Upside score ${v.toFixed(2)} — relative haul upside, not a probability`}>
+      <span className="upside-fill" style={{ width: `${len}%` }} />
+      <span className="upside-val">{v.toFixed(2)}</span>
+    </div>
+  )
+}
+
 function XPTable({ data }) {
-  const { sortKey, sortDir, toggle, sorted } = useSort('ownership')
+  const { sortKey, sortDir, toggle, setSort, sorted } = useSort('xp')
   const [selectedPlayer, setSelectedPlayer] = useState(null)
   const [showChart, setShowChart] = useState(false)
   const [search, setSearch] = useState('')
@@ -1492,6 +1541,20 @@ function XPTable({ data }) {
   const rows = sorted(filtered, accessor).slice(0, 50)
   const S = (props) => <SortTh {...props} sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
 
+  // Shared domain so every row's Range bar is visually comparable. Computed from the
+  // whole dataset (not the visible/sorted slice) so the scale is stable across sorting,
+  // searching and rank-mode changes. Min 12 so a low-ceiling set doesn't fill every bar.
+  const scaleMax = useMemo(
+    () => Math.max(12, ...data.map(p => p.breakdown?.ceiling ?? 0)),
+    [data]
+  )
+
+  const RANK_MODES = [
+    ['xp', 'Value'],
+    ['breakdown.p_haul', 'Upside'],
+    ['breakdown.floor', 'Floor'],
+  ]
+
   const toggleCompare = (id) => {
     setCompareIds(prev => {
       const next = new Set(prev)
@@ -1510,6 +1573,10 @@ function XPTable({ data }) {
     { label: 'Cost', get: p => (p.now_cost / 10).toFixed(1) },
     { label: 'Own%', get: p => p.ownership.toFixed(1) },
     { label: 'xP', get: p => p.xp.toFixed(2) },
+    { label: 'Expected (dist mean)', get: p => (p.breakdown.dist_mean ?? p.xp).toFixed(2) },
+    { label: 'Floor', get: p => (p.breakdown.floor ?? 0).toFixed(1) },
+    { label: 'Ceiling', get: p => (p.breakdown.ceiling ?? 0).toFixed(1) },
+    { label: 'Upside (p_haul)', get: p => (p.breakdown.p_haul ?? 0).toFixed(3) },
     { label: 'Diff Val', get: p => p.differential_value.toFixed(2) },
     { label: 'Mins', get: p => p.breakdown.minutes.toFixed(1) },
     { label: 'Goals', get: p => p.breakdown.goals.toFixed(1) },
@@ -1522,6 +1589,13 @@ function XPTable({ data }) {
     <>
       <div className="view-toolbar">
         <SearchInput value={search} onChange={setSearch} />
+        <div className="rank-toggle" role="group" aria-label="Rank by">
+          <span className="rank-toggle-label">Rank</span>
+          {RANK_MODES.map(([k, label]) => (
+            <button key={k} className={sortKey === k ? 'active' : ''}
+              onClick={() => setSort(k)}>{label}</button>
+          ))}
+        </div>
         <button className={`toolbar-btn ${showChart ? 'active' : ''}`} onClick={() => setShowChart(c => !c)}>
           {showChart ? 'Hide Chart' : 'Chart'}
         </button>
@@ -1534,6 +1608,12 @@ function XPTable({ data }) {
           Export CSV
         </button>
       </div>
+
+      <p className="view-subtitle">
+        <strong>Range</strong> = floor · expected · ceiling from the points distribution; the marker is the distribution's mean.
+        <strong> Upside</strong> is a relative haul-upside score (0–1), <em>not</em> a probability.
+        The headline <strong>xP</strong> is the served ranking value — equal to the mean for MID/FWD, blended toward recent form for GK/DEF.
+      </p>
 
       {showChart && <DifferentialScatter data={filtered} />}
 
@@ -1550,6 +1630,8 @@ function XPTable({ data }) {
               <S label="Cost" field="now_cost" />
               <S label="Own%" field="ownership" />
               <S label="xP" field="xp" />
+              <S label="Range" field="breakdown.dist_mean" />
+              <S label="Upside" field="breakdown.p_haul" />
               <S label="Diff Val" field="differential_value" />
               <S label="Mins" field="breakdown.minutes" />
               <S label="Goals" field="breakdown.goals" />
@@ -1574,6 +1656,8 @@ function XPTable({ data }) {
                 <td>{formatCost(p.now_cost)}</td>
                 <td>{p.ownership.toFixed(1)}%</td>
                 <td className="xp">{p.xp.toFixed(2)}</td>
+                <td className="td-dist"><DistBar floor={p.breakdown.floor} mean={p.breakdown.dist_mean ?? p.xp} ceiling={p.breakdown.ceiling} max={scaleMax} /></td>
+                <td className="td-upside"><UpsideBar value={p.breakdown.p_haul} /></td>
                 <td className={p.differential_value >= 3 ? 'diff-high' : p.differential_value >= 1.5 ? 'diff-mid' : ''}>{p.differential_value.toFixed(2)}</td>
                 <td>{p.breakdown.minutes.toFixed(1)}</td>
                 <td>{p.breakdown.goals.toFixed(1)}</td>
@@ -3917,6 +4001,7 @@ function AdvisorChat({ managerId }) {
   const [messages, setMessages] = useState([])   // {role:'user'|'assistant', content, tools?, error?}
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
+  const [meta, setMeta] = useState(null)          // {provider, model} from the last reply
   const scrollRef = useRef(null)
 
   const SUGGESTIONS = [
@@ -3946,6 +4031,7 @@ function AdvisorChat({ managerId }) {
         body: JSON.stringify({ message: msg, history }),
       })
       const data = await r.json()
+      if (data.provider) setMeta({ provider: data.provider, model: data.model })
       if (data.error) {
         setMessages(m => [...m, { role: 'assistant', content: data.error, error: true }])
       } else {
@@ -3964,7 +4050,13 @@ function AdvisorChat({ managerId }) {
     <div className="advisor">
       <div className="advisor-head">
         <div className="advisor-title"><Sparkles size={16} strokeWidth={1.5} /> AI Advisor</div>
-        <div className="advisor-sub">Grounded in your xP model · runs locally · ~1 min per reply</div>
+        <div className="advisor-sub">
+          {meta
+            ? (meta.provider === 'groq'
+                ? `Grounded in your xP model · ${meta.model} via Groq`
+                : `Grounded in your xP model · local ${meta.model} (slow on CPU)`)
+            : 'Grounded in your xP model · for the upcoming gameweek'}
+        </div>
       </div>
 
       <div className="advisor-thread" ref={scrollRef}>
