@@ -14,7 +14,7 @@ _eo_cache_time: dict[str, float] = {}
 
 
 async def get_bootstrap():
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(timeout=20.0) as client:
         r = await client.get(f"{FPL_BASE}/bootstrap-static/")
         r.raise_for_status()
         return r.json()
@@ -106,7 +106,7 @@ def _upsert_players(db: Session, players: list[dict]) -> int:
 
 
 async def get_fixtures():
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(timeout=20.0) as client:
         r = await client.get(f"{FPL_BASE}/fixtures/")
         r.raise_for_status()
         return r.json()
@@ -189,74 +189,141 @@ def _upsert_player_fixture(db: Session, player_id: int, history: list[dict]) -> 
 
 
 async def get_live_gw_data(event: int):
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(timeout=20.0) as client:
         r = await client.get(f"{FPL_BASE}/event/{event}/live/")
         r.raise_for_status()
         return r.json()
 
 
 async def get_manager_picks(manager_id: int, event: int):
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(timeout=20.0) as client:
         r = await client.get(f"{FPL_BASE}/entry/{manager_id}/event/{event}/picks/")
         r.raise_for_status()
         return r.json()
 
 
 async def get_manager_info(manager_id: int):
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(timeout=20.0) as client:
         r = await client.get(f"{FPL_BASE}/entry/{manager_id}/")
         r.raise_for_status()
         return r.json()
 
 
 async def get_manager_history(manager_id: int):
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(timeout=20.0) as client:
         r = await client.get(f"{FPL_BASE}/entry/{manager_id}/history/")
         r.raise_for_status()
         return r.json()
 
 
 async def get_manager_transfers(manager_id: int):
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(timeout=20.0) as client:
         r = await client.get(f"{FPL_BASE}/entry/{manager_id}/transfers/")
         r.raise_for_status()
         return r.json()
 
 
-async def get_livefpl_eo(event: int) -> dict:
-    """Fetch effective ownership from LiveFPL for a given GW.
-    Returns {player_id: eo_percentage}. Cached for 5 minutes."""
-    global _eo_cache, _eo_cache_time
+EO_LEAGUE_ID = 314  # FPL "Overall" classic league — every entry, ranked
+_EO_PAGE_SIZE = 50
+_EO_TTL = 300  # short TTL = "refresh live" through a GW
 
-    cache_key = f"eo_{event}"
-    if cache_key in _eo_cache and time.time() - _eo_cache_time.get(cache_key, 0) < 300:
+
+async def _get_league_page(client: httpx.AsyncClient, page: int, league_id: int = EO_LEAGUE_ID):
+    r = await client.get(
+        f"{FPL_BASE}/leagues-classic/{league_id}/standings/",
+        params={"page_standings": page},
+    )
+    r.raise_for_status()
+    return r.json()
+
+
+async def sample_manager_ids(
+    client: httpx.AsyncClient, k: int = 100, around_rank: int | None = None
+) -> list[int]:
+    """Return up to k distinct manager entry ids from the overall league.
+
+    around_rank=None -> 'elite' bracket: the top k managers (pages from 1).
+    around_rank=R    -> 'your bracket': managers near rank R. rank ~= page*50,
+                        so centre on page R/50 and fan out. Verified: page 2000
+                        lands at rank ~99,555."""
+    ids: list[int] = []
+    if around_rank:
+        centre = max(1, round(around_rank / _EO_PAGE_SIZE))
+        span = max(1, (k // _EO_PAGE_SIZE) // 2 + 1)
+        pages = list(range(max(1, centre - span), centre + span + 1))
+    else:
+        pages = list(range(1, k // _EO_PAGE_SIZE + 2))
+
+    for pg in pages:
+        try:
+            data = await _get_league_page(client, pg)
+        except Exception:
+            break
+        standings = data.get("standings", {})
+        for row in standings.get("results", []):
+            ids.append(row["entry"])
+        if len(ids) >= k or not standings.get("has_next", False):
+            break
+    return ids[:k]
+
+
+async def sample_manager_teams(
+    event: int, k: int = 100, around_rank: int | None = None
+) -> tuple[dict[int, list[dict]], int]:
+    """Sample k actual manager teams from a rank bracket and return their raw picks.
+
+    Returns ({manager_id: picks}, n_loaded). picks is the FPL
+    `entry/{id}/event/{event}/picks/` list of {"element", "multiplier", ...}.
+    EO (compute_effective_ownership) is one aggregate of this; the Monte Carlo rank
+    engine needs the per-manager teams themselves (to score each of the K individually
+    and read off your rank among them), so the raw picks are what we cache.
+
+    Short-TTL cached so repeated requests within a GW reuse one sample ('refresh live'
+    without paying k HTTP calls per click). n_loaded == 0 means sampling failed —
+    callers must treat that as an error, not as an empty field."""
+    global _eo_cache, _eo_cache_time
+    bucket = "elite" if around_rank is None else f"r{int(around_rank) // 10000}"
+    cache_key = f"teams_{event}_{bucket}_k{k}"
+    if cache_key in _eo_cache and time.time() - _eo_cache_time.get(cache_key, 0) < _EO_TTL:
         return _eo_cache[cache_key]
 
+    picks_by_mgr: dict[int, list[dict]] = {}
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
-            r = await client.get(f"https://www.livefpl.net/api/eo/{event}")
-            r.raise_for_status()
-            data = r.json()
-
-        eo_map: dict[int, float] = {}
-        if isinstance(data, list):
-            for item in data:
-                pid = item.get("id") or item.get("element")
-                eo = item.get("eo") or item.get("effective_ownership")
-                if pid and eo is not None:
-                    eo_map[int(pid)] = float(eo)
-        elif isinstance(data, dict):
-            for k, v in data.items():
+        async with httpx.AsyncClient(timeout=15) as client:
+            mgr_ids = await sample_manager_ids(client, k=k, around_rank=around_rank)
+            for i, mid in enumerate(mgr_ids):
                 try:
-                    eo_map[int(k)] = float(v) if isinstance(v, (int, float)) else float(v.get("eo", 0))
-                except (ValueError, AttributeError):
-                    pass
-
-        _eo_cache[cache_key] = eo_map
-        _eo_cache_time[cache_key] = time.time()
-        return eo_map
+                    r = await client.get(f"{FPL_BASE}/entry/{mid}/event/{event}/picks/")
+                    r.raise_for_status()
+                    picks_by_mgr[mid] = r.json().get("picks", [])
+                except Exception:
+                    continue  # a manager may not have picks for this GW yet
+                if (i + 1) % 20 == 0:
+                    await asyncio.sleep(0.3)
     except Exception:
-        return _eo_cache.get(cache_key, {})
+        return _eo_cache.get(cache_key, ({}, 0))
+
+    result = (picks_by_mgr, len(picks_by_mgr))
+    if result[1] > 0:
+        _eo_cache[cache_key] = result
+        _eo_cache_time[cache_key] = time.time()
+    return result
+
+
+async def compute_effective_ownership(
+    event: int, k: int = 100, around_rank: int | None = None
+) -> tuple[dict[int, float], int]:
+    """Compute real bracket EO by sampling k actual manager teams and averaging
+    multipliers (0/1/2/3). Replaces the dead LiveFPL endpoint. EO is a by-product of
+    sample_manager_teams (which does the fetching + caching) — they share one sample.
+
+    Returns (eo, n_loaded): eo is {player_id: eo_percent}; n_loaded is how many
+    managers' picks actually loaded. n_loaded == 0 means sampling failed — callers
+    must treat an empty result as an error, not as zero ownership for everyone."""
+    from analysis.effective_ownership import aggregate_eo
+
+    picks_by_mgr, n = await sample_manager_teams(event, k=k, around_rank=around_rank)
+    return aggregate_eo(picks_by_mgr), n
 
 
 async def sync_all(db: Session):
@@ -281,7 +348,7 @@ async def sync_player_histories(db: Session, player_ids: list[int] | None = None
         player_ids = [r[0] for r in rows]
 
     total = 0
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(timeout=20.0) as client:
         for i, pid in enumerate(player_ids):
             data = await get_element_summary(pid, client)
             count = _upsert_player_fixture(db, pid, data["history"])

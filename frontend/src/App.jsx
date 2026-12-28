@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useRef, useCallback, useLayoutEffect } from 'react'
 import { ScatterChart, Scatter, XAxis, YAxis, CartesianGrid, Tooltip as RTooltip, ResponsiveContainer, BarChart, Bar, Cell, LineChart, Line } from 'recharts'
-import { LayoutDashboard, Target, Crown, Users, Activity, TrendingUp, Zap, Radio, Grid3x3, User, ArrowLeftRight, Calendar, CalendarDays, BarChart3, ChevronLeft, ChevronRight, Menu, Sun, Moon, UserCircle, LogOut, Trophy, Gem, ClipboardList, Bolt, Shuffle, Link2, ChevronDown, ChevronUp, Crosshair, DollarSign, Shield, AlertTriangle, BarChart2, Percent, Search, X, Plus } from 'lucide-react'
+import { LayoutDashboard, Target, Crown, Users, Activity, TrendingUp, Zap, Radio, Grid3x3, User, ArrowLeftRight, Calendar, CalendarDays, BarChart3, ChevronLeft, ChevronRight, Menu, Sun, Moon, UserCircle, LogOut, Trophy, Gem, ClipboardList, Bolt, Shuffle, Link2, ChevronDown, ChevronUp, Crosshair, DollarSign, Shield, AlertTriangle, BarChart2, Percent, Search, X, Plus, Sparkles, Send } from 'lucide-react'
 import './App.css'
 
 const API = 'http://localhost:8081/api'
@@ -19,6 +19,8 @@ const NAV_ICONS = {
   momentum: Zap, live: Radio, pickteam: Grid3x3, myteam: User, transfers: ArrowLeftRight,
   planner: Calendar, allfix: CalendarDays, fixtures: BarChart3,
   accuracy: BarChart2, probabilities: Percent, ticker: CalendarDays, pricewatch: DollarSign, setpieces: Crosshair, risk: AlertTriangle,
+  rankmover: Trophy,
+  advisor: Sparkles,
 }
 
 function formatCost(tenths) {
@@ -516,6 +518,7 @@ function App() {
   const [setPieceData, setSetPieceData] = useState(null)
   const [playerRiskData, setPlayerRiskData] = useState(null)
   const [fixtureProbData, setFixtureProbData] = useState(null)
+  const [rankMoverData, setRankMoverData] = useState(null)
   const [pickTeamData, setPickTeamData] = useState(null)
   const [captaincyData, setCaptaincyData] = useState([])
   const [liveData, setLiveData] = useState(null)
@@ -577,6 +580,11 @@ function App() {
     setManagerId(id)
     try { localStorage.setItem('fpl_manager_id', id) } catch {}
     setAccountIdInput('')
+    // persist to the advisor backend so the AI Advisor tab reasons about this team
+    fetch(`${API}/advisor/manager-id`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ manager_id: Number(id) }),
+    }).catch(() => {})
     fetch(`${API}/analytics/manager-info/${id}`)
       .then(r => r.json())
       .then(data => {
@@ -713,6 +721,20 @@ function App() {
     setLoading(false)
   }
 
+  const fetchRankMover = async () => {
+    if (!managerId) return
+    try { localStorage.setItem('fpl_manager_id', managerId) } catch {}
+    setLoading(true)
+    try {
+      const r = await fetch(`${API}/analytics/rank-mover?manager_id=${managerId}`)
+      const data = await r.json()
+      setRankMoverData(data)
+    } catch (e) {
+      console.error(e)
+    }
+    setLoading(false)
+  }
+
   useEffect(() => {
     if (!livePolling || tab !== 'live') return
     const id = setInterval(() => fetchLiveTeam(true), 60000)
@@ -757,6 +779,7 @@ function App() {
     if (tab === 'transfers' && managerId) fetchTransfers()
     if (tab === 'planner' && managerId) fetchPlanner()
     if (tab === 'chips' && !chipData && managerId) fetchChipStrategy()
+    if (tab === 'rankmover' && !rankMoverData && managerId) fetchRankMover()
     if (tab === 'accuracy' && !accuracyData) fetchData('accuracy', setAccuracyData)
     if (tab === 'pricewatch' && !priceWatchData) fetchData('price-watch', setPriceWatchData)
     if (tab === 'ticker' && !fixtureTickerData) fetchData('fixture-ticker', setFixtureTickerData)
@@ -794,12 +817,14 @@ function App() {
     {
       title: 'My FPL',
       items: [
+        { id: 'advisor', label: 'AI Advisor' },
         { id: 'live', label: 'Live GW' },
         { id: 'pickteam', label: 'Pick Team' },
         { id: 'myteam', label: 'My Team' },
         { id: 'transfers', label: 'Transfers' },
         { id: 'planner', label: 'Transfer Planner' },
         { id: 'chips', label: 'Chip Strategy' },
+        { id: 'rankmover', label: 'Rank Mover' },
         { id: 'risk', label: 'Squad Risk' },
       ],
     },
@@ -1067,6 +1092,8 @@ function App() {
             setLoading(true)
             fetch(`${API}/analytics/player-risk/${managerId}`).then(r => r.json()).then(setPlayerRiskData).catch(console.error).finally(() => setLoading(false))
           }} />}
+          {tab === 'rankmover' && <RankMoverView data={rankMoverData} managerId={managerId} onFetch={fetchRankMover} />}
+          {tab === 'advisor' && <AdvisorChat managerId={managerId} />}
         </main>
       </div>
       </div>
@@ -2072,6 +2099,7 @@ function TransferEnrBadges({ t, side = 'in' }) {
 
 function PickTeamView({ data, managerId, freeTransfers, setFreeTransfers, onFetch }) {
   const [signalFilter, setSignalFilter] = useState('auto')
+  const [chip, setChip] = useState('none')
   const [manualTransfers, setManualTransfers] = useState([])
   const [showTransferForm, setShowTransferForm] = useState(false)
   const [selectedOut, setSelectedOut] = useState(null)
@@ -2136,6 +2164,26 @@ function PickTeamView({ data, managerId, freeTransfers, setFreeTransfers, onFetc
       setSearching(false)
     }, 300)
   }
+
+  const chipMath = useMemo(() => {
+    const squad = data?.squad || []
+    if (!squad.length) return null
+    const xi = squad.filter(s => s.recommended_starting)
+    const bench = squad.filter(s => !s.recommended_starting)
+    const cap = squad.find(s => s.recommended_captain)
+    const xiSum = xi.reduce((a, s) => a + s.xp, 0)
+    const benchSum = bench.reduce((a, s) => a + s.xp, 0)
+    const capXp = cap ? cap.xp : 0
+    // Projected GW points WITH captain doubling (unlike data.starting_xp, which is the
+    // raw XI sum). TC = captain counts ×3; BB = all 4 bench players also score.
+    const none = xiSum + capXp
+    return {
+      cap: cap?.web_name,
+      benchSum,
+      totals: { none, tc: none + capXp, bb: none + benchSum },
+      deltas: { none: 0, tc: capXp, bb: benchSum },
+    }
+  }, [data])
 
   if (!managerId) return <div className="view myteam-view"><p className="no-manager-msg">Link your FPL account in the top-right menu to use Pick Team.</p></div>
   return (
@@ -2264,6 +2312,30 @@ function PickTeamView({ data, managerId, freeTransfers, setFreeTransfers, onFetc
             </div>
           </div>
 
+          {chipMath && (
+            <div className="chip-panel">
+              <div className="chip-panel-head">
+                <h3>Chip Usage</h3>
+                <div className="prob-toggle">
+                  <button className={chip === 'none' ? 'active' : ''} onClick={() => setChip('none')}>No Chip</button>
+                  <button className={chip === 'tc' ? 'active' : ''} onClick={() => setChip('tc')}>Triple Captain</button>
+                  <button className={chip === 'bb' ? 'active' : ''} onClick={() => setChip('bb')}>Bench Boost</button>
+                </div>
+              </div>
+              <div className="chip-projection">
+                <div className="chip-proj-main">
+                  <span className="chip-proj-val">{chipMath.totals[chip].toFixed(1)}</span>
+                  <span className="chip-proj-lbl">projected GW points{chip !== 'none' && <span className="chip-delta"> +{chipMath.deltas[chip].toFixed(1)}</span>}</span>
+                </div>
+                <div className="chip-proj-note">
+                  {chip === 'none' && 'Captain counts double. Switch a chip to see its point impact on your current squad.'}
+                  {chip === 'tc' && `${chipMath.cap} scores ×3 instead of ×2 — adds their ${chipMath.deltas.tc.toFixed(1)} xP again.`}
+                  {chip === 'bb' && `All 4 bench players score — adds ${chipMath.benchSum.toFixed(1)} bench xP.`}
+                </div>
+              </div>
+            </div>
+          )}
+
           {data.changes.length > 0 && (
             <div className="pick-changes">
               <h3>Suggested Changes</h3>
@@ -2283,14 +2355,14 @@ function PickTeamView({ data, managerId, freeTransfers, setFreeTransfers, onFetc
             ...s, is_captain: s.recommended_captain, is_vice_captain: s.recommended_vice, starting: true
           }))} showCaptain={true} signalFilter={signalFilter} />
 
-          <h3>Bench</h3>
-          <table className="data-table">
+          <h3>Bench {chip === 'bb' && <span className="chip-bench-active">active — Bench Boost</span>}</h3>
+          <table className={`data-table ${chip === 'bb' ? 'bench-boosted' : ''}`}>
             <thead>
               <tr><th>#</th><th>Player</th><th>Pos</th><th>Team</th><th>xP</th><th>Flags</th></tr>
             </thead>
             <tbody>
               {data.squad.filter(s => !s.recommended_starting).map((s, i) => (
-                <tr key={s.player_id}>
+                <tr key={s.player_id} className={chip === 'bb' ? 'bench-row-active' : ''}>
                   <td>{i + 1}</td>
                   <td className="name">{s.web_name}</td>
                   <td><span className={`pos pos-${s.position}`}>{s.position}</span></td>
@@ -3679,6 +3751,263 @@ function PlayerRiskView({ data, managerId, onFetch }) {
           </div>
         </div>
       ))}
+    </div>
+  )
+}
+
+function RankMoverView({ data, managerId, onFetch }) {
+  const [lens, setLens] = useState('chase')
+  if (!managerId) return <div className="card">Link your FPL account to see rank-movement analysis</div>
+  if (!data) return <div className="card"><button className="btn-primary" onClick={onFetch}>Load Rank Mover</button></div>
+  if (data.error) return <div className="card">{data.error}</div>
+
+  const board = [...(data.captain_board || [])].sort((a, b) =>
+    lens === 'chase' ? b.chase - a.chase : b.protect - a.protect)
+  const lensCaptain = lens === 'chase' ? data.chase_captain : data.protect_captain
+
+  const mc = data.mc && !data.mc.error ? data.mc : null
+  const mcBoard = mc ? [...(mc.captain_board || [])].sort((a, b) =>
+    lens === 'chase' ? b.chase - a.chase : b.protect - a.protect) : []
+  const mcLensCaptain = mc ? (lens === 'chase' ? mc.mc_chase_captain : mc.mc_protect_captain) : null
+  const pct = v => `${(v * 100).toFixed(0)}%`
+
+  const capCard = (label, name, sub, cls) => (
+    <div className={`rm-cap-card ${cls}`}>
+      <span className="rm-cap-label">{label}</span>
+      <span className="rm-cap-name">{name || '—'}</span>
+      <span className="rm-cap-sub">{sub}</span>
+    </div>
+  )
+
+  return (
+    <div className="view rank-mover-view">
+      <div className="rm-header card">
+        <div className="rm-stat"><span className="rm-stat-val">#{data.overall_rank?.toLocaleString()}</span><span className="rm-stat-lbl">Overall rank</span></div>
+        <div className="rm-stat"><span className="rm-stat-val">{data.net_swing > 0 ? '+' : ''}{data.net_swing}</span><span className="rm-stat-lbl">Expected pts vs field (E[D])</span></div>
+        <div className="rm-stat"><span className="rm-stat-val">±{data.rank_sigma}</span><span className="rm-stat-lbl">Rank volatility (σ)</span></div>
+        <div className="rm-stat"><span className="rm-stat-val">{data.n_mine_loaded}/{data.n_elite_loaded}</span><span className="rm-stat-lbl">Teams sampled (mine/elite)</span></div>
+      </div>
+      <p className="view-subtitle">
+        EO sampled from GW{data.eo_gw}; xP projects GW{data.xp_gw}. "Chasing" rank means taking
+        differential variance (own what the field doesn't); "protecting" means tracking the template.
+        EO only changes a decision through variance — the expected-value pick is always max xP.
+      </p>
+
+      <div className="rm-caps">
+        {capCard('Expected-value captain', data.ev_captain, 'highest xP', 'rm-ev')}
+        {capCard('Chase captain', data.chase_captain, 'best upside', 'rm-chase')}
+        {capCard('Protect captain', data.protect_captain, 'best floor', 'rm-protect')}
+      </div>
+
+      <div className="rm-section-head">
+        <h3>Captaincy board</h3>
+        <div className="prob-toggle">
+          <button className={lens === 'chase' ? 'active' : ''} onClick={() => setLens('chase')}>Chase</button>
+          <button className={lens === 'protect' ? 'active' : ''} onClick={() => setLens('protect')}>Protect</button>
+        </div>
+      </div>
+      <table className="data-table">
+        <thead>
+          <tr><th>Player</th><th>Pos</th><th>xP</th><th>σ</th><th>EO mine</th><th>EO elite</th><th>E[D]</th><th>Chase (μ+σ)</th><th>Protect (μ−σ)</th></tr>
+        </thead>
+        <tbody>
+          {board.map(r => (
+            <tr key={r.player_id} className={r.web_name === lensCaptain ? 'rm-row-pick' : ''}>
+              <td className="name">{r.web_name}</td>
+              <td><span className={`pos pos-${r.pos}`}>{r.pos}</span></td>
+              <td>{r.xp.toFixed(2)}</td>
+              <td className="rm-muted">{r.std.toFixed(1)}</td>
+              <td>{r.eo_mine.toFixed(0)}%</td>
+              <td className="rm-muted">{r.eo_elite.toFixed(0)}%</td>
+              <td className="rm-muted">{r.mu_D.toFixed(1)}</td>
+              <td className={lens === 'chase' ? 'rm-hot' : ''}>{r.chase.toFixed(2)}</td>
+              <td className={lens === 'protect' ? 'rm-hot' : ''}>{r.protect.toFixed(2)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+
+      {mc && (
+        <div className="rm-mc">
+          <div className="rm-section-head">
+            <h3>Monte Carlo rank distribution <span className="rm-sub">— {mc.n_draws.toLocaleString()} simulated gameweeks vs your {data.n_mine_loaded}-team bracket</span></h3>
+          </div>
+          <p className="view-subtitle">
+            The analytic view above only knows the gap to the field <em>average</em>. This scores you against
+            the {data.n_mine_loaded} real teams on every simulated outcome — using each player's full haul-tail
+            shape — and reads off where you land. Captain picks are compared paired on identical draws, so
+            P(beats current) is a true head-to-head.
+          </p>
+          <div className="rm-header card">
+            <div className="rm-stat"><span className="rm-stat-val">{pct(mc.e_beat)}</span><span className="rm-stat-lbl">Field you beat (expected)</span></div>
+            <div className="rm-stat"><span className="rm-stat-val">{pct(mc.chase)}</span><span className="rm-stat-lbl">Good week (p90)</span></div>
+            <div className="rm-stat"><span className="rm-stat-val">{pct(mc.protect)}</span><span className="rm-stat-lbl">Bad-week floor (p10)</span></div>
+          </div>
+          <div className="rm-caps">
+            {capCard('MC EV captain', mc.mc_ev_captain, 'best expected position', 'rm-ev')}
+            {capCard('MC chase captain', mc.mc_chase_captain, 'best good-week upside', 'rm-chase')}
+            {capCard('MC protect captain', mc.mc_protect_captain, 'best floor', 'rm-protect')}
+          </div>
+          <table className="data-table">
+            <thead>
+              <tr><th>Captain</th><th>Pos</th><th>xP</th><th>Beat field</th><th>Good (p90)</th><th>Floor (p10)</th><th>P(beats current)</th></tr>
+            </thead>
+            <tbody>
+              {mcBoard.map(r => (
+                <tr key={r.player_id} className={r.web_name === mcLensCaptain ? 'rm-row-pick' : ''}>
+                  <td className="name">{r.web_name}</td>
+                  <td><span className={`pos pos-${r.pos}`}>{r.pos}</span></td>
+                  <td>{r.xp.toFixed(2)}</td>
+                  <td>{(r.e_beat * 100).toFixed(1)}%</td>
+                  <td className={lens === 'chase' ? 'rm-hot' : ''}>{pct(r.chase)}</td>
+                  <td className={lens === 'protect' ? 'rm-hot' : ''}>{pct(r.protect)}</td>
+                  <td className={r.p_improve > 0.5 ? 'rm-hot' : 'rm-muted'}>{pct(r.p_improve)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {data.mc && data.mc.error && (
+        <p className="view-subtitle rm-muted">Monte Carlo unavailable: {data.mc.error}</p>
+      )}
+
+      <div className="rm-cols">
+        <div className="rm-col">
+          <h3>Chase targets <span className="rm-sub">— differentials to climb with</span></h3>
+          <table className="data-table">
+            <thead><tr><th>Player</th><th>Pos</th><th>xP</th><th>σ</th><th>EO</th><th>Chase gain</th></tr></thead>
+            <tbody>
+              {(data.chase_targets || []).map(r => (
+                <tr key={r.player_id}>
+                  <td className="name">{r.web_name}</td>
+                  <td><span className={`pos pos-${r.pos}`}>{r.pos}</span></td>
+                  <td>{r.xp.toFixed(2)}</td>
+                  <td className="rm-muted">{r.std.toFixed(1)}</td>
+                  <td>{r.eo_mine.toFixed(0)}%</td>
+                  <td className="rm-hot">+{r.chase_gain.toFixed(2)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <div className="rm-col">
+          <h3>Protect gaps <span className="rm-sub">— template you don't own</span></h3>
+          <table className="data-table">
+            <thead><tr><th>Player</th><th>Pos</th><th>xP</th><th>EO mine</th><th>Rank bleed</th></tr></thead>
+            <tbody>
+              {(data.protect_gaps || []).map(r => (
+                <tr key={r.player_id}>
+                  <td className="name">{r.web_name}</td>
+                  <td><span className={`pos pos-${r.pos}`}>{r.pos}</span></td>
+                  <td>{r.xp.toFixed(2)}</td>
+                  <td>{r.eo_mine.toFixed(0)}%</td>
+                  <td className="rm-cold">{r.bleed.toFixed(2)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function AdvisorChat({ managerId }) {
+  const [messages, setMessages] = useState([])   // {role:'user'|'assistant', content, tools?, error?}
+  const [input, setInput] = useState('')
+  const [busy, setBusy] = useState(false)
+  const scrollRef = useRef(null)
+
+  const SUGGESTIONS = [
+    'Who should I captain this week, and why?',
+    'Should I make a transfer, or hold?',
+    'Which midfielders under £7.0m have the best xP?',
+    'Is my current lineup optimal?',
+  ]
+
+  useEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight
+  }, [messages, busy])
+
+  const send = async (text) => {
+    const msg = (text ?? input).trim()
+    if (!msg || busy) return
+    setInput('')
+    const history = messages
+      .filter(m => !m.error)
+      .map(m => ({ role: m.role, content: m.content }))
+    const next = [...messages, { role: 'user', content: msg }]
+    setMessages(next)
+    setBusy(true)
+    try {
+      const r = await fetch(`${API}/advisor/chat`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: msg, history }),
+      })
+      const data = await r.json()
+      if (data.error) {
+        setMessages(m => [...m, { role: 'assistant', content: data.error, error: true }])
+      } else {
+        setMessages(m => [...m, { role: 'assistant', content: data.reply || '(no answer)', tools: data.tool_calls || [] }])
+      }
+    } catch (e) {
+      setMessages(m => [...m, { role: 'assistant', content: 'Could not reach the advisor. Is the backend running?', error: true }])
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const onKey = (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send() } }
+
+  return (
+    <div className="advisor">
+      <div className="advisor-head">
+        <div className="advisor-title"><Sparkles size={16} strokeWidth={1.5} /> AI Advisor</div>
+        <div className="advisor-sub">Grounded in your xP model · runs locally · ~1 min per reply</div>
+      </div>
+
+      <div className="advisor-thread" ref={scrollRef}>
+        {messages.length === 0 && (
+          <div className="advisor-empty">
+            <p>Ask about captaincy, transfers, your lineup, or any player. Every answer is grounded in the model's projections for the upcoming gameweek — it won't guess.</p>
+            <div className="advisor-chips">
+              {SUGGESTIONS.map(s => (
+                <button key={s} className="advisor-chip" onClick={() => send(s)}>{s}</button>
+              ))}
+            </div>
+          </div>
+        )}
+        {messages.map((m, i) => (
+          <div key={i} className={`advisor-msg advisor-${m.role}${m.error ? ' advisor-err' : ''}`}>
+            {m.tools && m.tools.length > 0 && (
+              <div className="advisor-tools">
+                {m.tools.map((t, j) => <span key={j} className="advisor-tool">⚙ {t.tool}</span>)}
+              </div>
+            )}
+            <div className="advisor-bubble">{m.content}</div>
+          </div>
+        ))}
+        {busy && (
+          <div className="advisor-msg advisor-assistant">
+            <div className="advisor-bubble advisor-thinking">Thinking… <span className="advisor-dots"><i></i><i></i><i></i></span></div>
+          </div>
+        )}
+      </div>
+
+      <div className="advisor-input">
+        <textarea
+          value={input}
+          onChange={e => setInput(e.target.value)}
+          onKeyDown={onKey}
+          placeholder="Ask the advisor…  (Enter to send)"
+          rows={1}
+          disabled={busy}
+        />
+        <button className="advisor-send" onClick={() => send()} disabled={busy || !input.trim()} title="Send">
+          <Send size={16} strokeWidth={1.75} />
+        </button>
+      </div>
     </div>
   )
 }

@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.routers import bootstrap
 from app.routers.analytics import router as analytics_router
+from app.routers.advisor import router as advisor_router
 from app.db import Base, engine, SessionLocal
 from app.models import Event
 from app.services.fpl_client import sync_all, sync_player_histories
@@ -52,7 +53,7 @@ async def _auto_sync_loop():
                     bootstrap._invalidate_model_cache()
                     from app.routers.analytics import _get_live_models
                     _get_live_models(db)
-                    logger.info(f"Auto-sync: GW{new_gw} finished, data synced and models retrained (histories: {result.synced_count})")
+                    logger.info(f"Auto-sync: GW{new_gw} finished, data synced and models retrained (histories: {result.get('players_synced')} players, {result.get('fixture_rows')} rows)")
                     _last_synced_gw = new_gw
             finally:
                 db.close()
@@ -80,6 +81,7 @@ app.add_middleware(
 
 app.include_router(bootstrap.router)
 app.include_router(analytics_router)
+app.include_router(advisor_router)
 
 @app.get("/")
 def root():

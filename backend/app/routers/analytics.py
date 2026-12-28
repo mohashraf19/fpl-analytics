@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.db import get_db
 from app.models import Player, Team, Fixture, PlayerFixture, Event, ManualTransfer as ManualTransferModel
-from app.services.fpl_client import get_manager_picks, get_manager_info, get_manager_history, get_manager_transfers, get_live_gw_data, get_livefpl_eo, get_bootstrap
+from app.services.fpl_client import get_manager_picks, get_manager_info, get_manager_history, get_manager_transfers, get_live_gw_data, compute_effective_ownership, sample_manager_teams, get_bootstrap
 from analysis.component_models import (
     build_feature_rows, build_next_gw_features,
     train_live_models, predict_xp_with_models, walk_forward_xp,
@@ -32,6 +32,11 @@ from analysis.optimiser import (
 )
 from analysis.fixture_difficulty import compute_fdr, get_team_rankings
 from analysis.captaincy import _captain_value
+from analysis.effective_ownership import (
+    aggregate_eo, your_multipliers, rank_swing,
+    relative_score_moments, chase_protect_utils, Z_QUANTILE,
+    simulate_player_scores, field_score_matrix, rank_stats,
+)
 
 router = APIRouter(prefix="/api/analytics")
 
@@ -179,6 +184,8 @@ _cached_feature_rows: list | None = None
 _cached_feature_rows_gw: int | None = None
 _cached_all_xp: tuple | None = None
 _cached_all_xp_gw: int | None = None
+_cached_pmf_data: dict | None = None   # per-fixture pmfs for the MC rank engine
+_cached_pmf_data_gw = None
 
 
 def _current_finished_gw(db: Session) -> int:
@@ -279,9 +286,10 @@ async def _get_current_squad(manager_id: int, db: Session = None) -> tuple[dict,
     return info, picks
 
 
-async def _fetch_eo(db: Session) -> tuple[int, dict[int, float]]:
-    """Get EO data from LiveFPL — only meaningful during a live GW.
-    Returns (gw, {player_id: eo_percentage}), empty dict if unavailable."""
+async def _fetch_eo(db: Session, around_rank: int | None = None) -> tuple[int, dict[int, float]]:
+    """Compute bracket EO by sampling real manager teams (see
+    services.fpl_client.compute_effective_ownership). around_rank=None -> elite
+    (top-k) bracket. Returns (gw, {player_id: eo_percentage}), empty if unavailable."""
     latest_gw = (
         db.query(Event.id)
         .filter(Event.finished == True, Event.data_checked == True)
@@ -292,8 +300,8 @@ async def _fetch_eo(db: Session) -> tuple[int, dict[int, float]]:
         return 0, {}
     for try_gw in [latest_gw[0] + 1, latest_gw[0]]:
         try:
-            eo_data = await get_livefpl_eo(try_gw)
-            if eo_data:
+            eo_data, n = await compute_effective_ownership(try_gw, k=100, around_rank=around_rank)
+            if eo_data and n > 0:
                 return try_gw, eo_data
         except Exception:
             pass
@@ -409,6 +417,26 @@ def _compute_all_xp(db: Session) -> tuple[list[dict], dict[int, float], dict[int
     _cached_all_xp = result
     _cached_all_xp_gw = key
     return result
+
+
+def _get_pmf_data(db: Session) -> dict:
+    """Per-fixture points pmfs + per-player served-xP shift for the Monte Carlo rank
+    engine ({"pmfs", "shift", "points"}). Heavy — reruns prediction with
+    collect_pmfs — so memoized on the same key as _compute_all_xp and cleared
+    alongside it by _invalidate_feature_cache."""
+    global _cached_pmf_data, _cached_pmf_data_gw
+    key = (_current_finished_gw(db), _availability_fingerprint(db))
+    if _cached_pmf_data is not None and _cached_pmf_data_gw == key:
+        return _cached_pmf_data
+    xp_rows = _compute_all_xp(db)[0]
+    models = _get_live_models(db)
+    if models and xp_rows:
+        _, _, pmf_data = predict_xp_with_models(models, xp_rows, collect_pmfs=True)
+    else:
+        pmf_data = {"pmfs": {}, "shift": {}, "points": None}
+    _cached_pmf_data = pmf_data
+    _cached_pmf_data_gw = key
+    return pmf_data
 
 
 class PlayerXP(BaseModel):
@@ -1156,7 +1184,9 @@ async def get_live_team(manager_id: int, db: Session = Depends(get_db)):
     signals = _compute_player_signals(db, player_xps)
 
     try:
-        eo_data = await get_livefpl_eo(current_gw)
+        eo_data, _ = await compute_effective_ownership(
+            current_gw, k=100, around_rank=info.get("summary_overall_rank")
+        )
     except Exception:
         eo_data = {}
 
@@ -3177,6 +3207,249 @@ def get_fixture_probabilities(
         "events": events,
         "clean_sheets": cs_summary,
         "goal_scorers": goals_capped,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Rank Mover — the "move my rank" differential engine
+# ---------------------------------------------------------------------------
+# EO is computed ourselves from sampled real manager teams (the LiveFPL endpoint
+# is dead — see services.fpl_client.compute_effective_ownership). Two layers:
+# (1) the flat analytic form swing[p] = (your_mult[p] - EO[p]/100) * xP[p] and its
+# variance-aware chase/protect, and (2) the Monte Carlo engine (the `mc` block) that
+# draws each player's points from the model's full pmf, scores you against the K real
+# bracket teams per draw, and reads off your RANK among them — the shape and rank
+# info the analytic form provably cannot reach. Decisions rank against your-bracket
+# EO (your actual field); elite EO is shown alongside as "what the sharks do".
+
+@router.get("/rank-mover")
+async def get_rank_mover(
+    manager_id: int = Query(..., description="Your FPL entry/manager id"),
+    db: Session = Depends(get_db),
+    k: int = Query(100, ge=20, le=500, description="Managers sampled per bracket"),
+):
+    """Rank every decision by expected rank movement for a specific manager.
+
+    Pre-deadline the upcoming GW's real picks don't exist, so EO + your team are
+    sampled from the latest finished GW (EO is sticky week-to-week); xP is the
+    upcoming-GW projection. Response notes both GWs."""
+    try:
+        info = await get_manager_info(manager_id)
+    except Exception as e:
+        return {"error": f"Could not fetch manager {manager_id}: {e}"}
+
+    overall_rank = info.get("summary_overall_rank")
+
+    eo_gw_row = (
+        db.query(Event.id)
+        .filter(Event.finished == True, Event.data_checked == True)
+        .order_by(Event.id.desc())
+        .first()
+    )
+    if not eo_gw_row:
+        return {"error": "No finished gameweek to sample EO from yet"}
+    eo_gw = eo_gw_row[0]
+
+    try:
+        picks = (await get_manager_picks(manager_id, eo_gw)).get("picks", [])
+    except Exception as e:
+        return {"error": f"Could not fetch your team for GW{eo_gw}: {e}"}
+    if not picks:
+        return {"error": f"No picks found for manager {manager_id} in GW{eo_gw}"}
+
+    your_mult = your_multipliers(picks)
+
+    try:
+        # Raw field teams (the Monte Carlo engine scores each individually); EO is
+        # the aggregate of the same sample, so no extra fetching.
+        field_mine, n_mine = await sample_manager_teams(eo_gw, k=k, around_rank=overall_rank)
+        field_elite, n_elite = await sample_manager_teams(eo_gw, k=k, around_rank=None)
+    except Exception as e:
+        return {"error": f"EO sampling failed: {e}"}
+    if not field_mine or not field_elite or n_mine == 0 or n_elite == 0:
+        return {"error": f"EO sampling returned no manager teams (mine={n_mine}, elite={n_elite}) — cannot compute rank movement"}
+    eo_mine = aggregate_eo(field_mine)
+    eo_elite = aggregate_eo(field_elite)
+
+    xp_rows, player_xps, breakdowns = _compute_all_xp(db)
+    xp_gw = xp_rows[0]["event"] if xp_rows else eo_gw + 1
+
+    players_db = {p.id: p for p in db.query(Player).all()}
+    teams_map = {t.id: t.short_name for t in db.query(Team).all()}
+
+    # Var[S_p] = pred_std**2 from the distributional model. NOTE: breakdowns keep
+    # only the FIRST fixture's pred_std per player (see predict_xp_with_models), so a
+    # DGW under-counts variance in this analytic form. The MC block below avoids it
+    # (it sums per-fixture pmf draws); this analytic var does not.
+    var = {pid: float(bd.get("pred_std", 0.0)) ** 2 for pid, bd in breakdowns.items()}
+
+    # Descriptive decomposition (the flat form): EV rank drift per player. This is
+    # NOT a decision ranker — EO cancels from decisions on the mean; it only tells
+    # you where your expected score sits vs the field, player by player.
+    swings = rank_swing(your_mult, eo_mine, player_xps)
+
+    # Baseline distribution of D (your score minus your bracket's).
+    base_mu, base_sigma = relative_score_moments(your_mult, eo_mine, player_xps, var)
+
+    def _meta(pid: int) -> dict:
+        p = players_db.get(pid)
+        bd = breakdowns.get(pid, {})
+        return {
+            "player_id": pid,
+            "web_name": p.web_name if p else str(pid),
+            "pos": POS_NAMES.get(p.element_type, "?") if p else "?",
+            "team": teams_map.get(p.team, "?") if p else "?",
+            "cost": p.now_cost if p else 0,
+            "xp": round(player_xps.get(pid, 0.0), 2),
+            "std": round(float(bd.get("pred_std", 0.0)), 2) if bd else 0.0,
+            "eo_mine": round(eo_mine.get(pid, 0.0), 1),
+            "eo_elite": round(eo_elite.get(pid, 0.0), 1),
+            "p_haul": round(bd.get("p_haul", 0.0), 3) if bd else 0.0,
+        }
+
+    # --- Your squad: EV swing + how much rank VARIANCE each player drives ---
+    squad = []
+    for pid, mult in your_mult.items():
+        m = _meta(pid)
+        m["your_mult"] = mult
+        w = mult - eo_mine.get(pid, 0.0) / 100.0
+        m["swing"] = round(swings.get(pid, 0.0), 3)       # EV contribution to D
+        m["var_contrib"] = round(w * w * var.get(pid, 0.0), 3)  # variance share
+        squad.append(m)
+    squad.sort(key=lambda r: r["swing"])  # most negative EV exposure first
+    net_swing = round(sum(r["swing"] for r in squad), 3)
+
+    # --- Captaincy board: the FULL D distribution under each captain choice ---
+    # For each owned starter, move the armband to them and recompute (mu, sigma),
+    # then score chase (mu+zσ) and protect (mu-zσ). Same ordering info, both lenses.
+    cur_cap = next((pid for pid, mt in your_mult.items() if mt >= 2), None)
+    captain_board = []
+    for pid, mult in your_mult.items():
+        if mult < 1:
+            continue  # only starters can wear the armband
+        trial = dict(your_mult)
+        if cur_cap is not None:
+            trial[cur_cap] = 1
+        trial[pid] = 2
+        mu, sigma = relative_score_moments(trial, eo_mine, player_xps, var)
+        chase, protect = chase_protect_utils(mu, sigma)
+        m = _meta(pid)
+        m["mu_D"] = round(mu, 2)
+        m["sigma_D"] = round(sigma, 2)
+        m["chase"] = round(chase, 2)
+        m["protect"] = round(protect, 2)
+        captain_board.append(m)
+    ev_cap = max(captain_board, key=lambda r: r["xp"])["web_name"] if captain_board else None
+    chase_cap = max(captain_board, key=lambda r: r["chase"])["web_name"] if captain_board else None
+    protect_cap = max(captain_board, key=lambda r: r["protect"])["web_name"] if captain_board else None
+
+    # --- Chase targets: not-owned players whose variance you'd ADD by starting them.
+    # Ranked by chase utility of D with the player hypothetically started (mult 1),
+    # isolating their differential character. High-xP low-EO players rise; pure punts
+    # must still clear their mean deficit (the mean term penalises low xP).
+    chase_targets = []
+    for pid, xp in player_xps.items():
+        if your_mult.get(pid, 0) > 0 or xp < 3.0:
+            continue
+        trial = dict(your_mult)
+        trial[pid] = 1
+        mu, sigma = relative_score_moments(trial, eo_mine, player_xps, var)
+        chase, _ = chase_protect_utils(mu, sigma)
+        m = _meta(pid)
+        m["chase_gain"] = round(chase - (base_mu + Z_QUANTILE * base_sigma), 3)
+        chase_targets.append(m)
+    chase_targets.sort(key=lambda r: r["chase_gain"], reverse=True)
+
+    # --- Protect gaps: heavily-owned players you DON'T have. Not owning them is the
+    # variance you can't control — if they haul you fall with no offset. Own them to
+    # move with the pack. Ranked by the EV rank you bleed by their absence.
+    protect_gaps = []
+    for pid, eo_m in eo_mine.items():
+        if your_mult.get(pid, 0) > 0 or eo_m < 50.0:
+            continue
+        xp = player_xps.get(pid, 0.0)
+        if xp <= 0:
+            continue
+        m = _meta(pid)
+        m["bleed"] = round(-(eo_m / 100.0) * xp, 3)
+        protect_gaps.append(m)
+    protect_gaps.sort(key=lambda r: r["bleed"])
+
+    # --- Monte Carlo rank distribution: the layer the analytic form can't reach ---
+    # Draw each player's GW points from the model's FULL pmf, score YOU and every
+    # sampled bracket manager on the same draws, read off your rank among them. The
+    # analytic chase/protect above only know the mean & variance of the gap to the
+    # field AVERAGE; this knows your position in the real field and the haul-tail
+    # shape. MC is additive — any failure leaves the analytic response intact.
+    mc = None
+    try:
+        pmf_data = _get_pmf_data(db)
+        if pmf_data["pmfs"]:
+            field_players = {pk["element"] for picks in field_mine.values() for pk in picks}
+            player_ids = sorted(set(your_mult) | field_players)
+            S, pid_index = simulate_player_scores(
+                player_ids, pmf_data["pmfs"], pmf_data["shift"],
+                pmf_data["points"], n_draws=5000, seed=0,
+            )
+            fs = field_score_matrix(field_mine, pid_index, S)
+            base_rs = rank_stats(your_mult, pid_index, S, fs)
+
+            mc_board = []
+            for pid, mult in your_mult.items():
+                if mult < 1:
+                    continue  # only starters can wear the armband
+                trial = dict(your_mult)
+                if cur_cap is not None:
+                    trial[cur_cap] = 1
+                trial[pid] = 2
+                rs = rank_stats(trial, pid_index, S, fs)
+                mm = _meta(pid)
+                mm["e_beat"] = round(rs["e_beat"], 3)   # expected bracket position (↑ better)
+                mm["chase"] = round(rs["chase"], 3)     # good-case position (p90)
+                mm["protect"] = round(rs["protect"], 3) # floor (p10)
+                # P(this armband beats the CURRENT pick), paired on identical draws
+                mm["p_improve"] = round(float((rs["beat_frac"] > base_rs["beat_frac"]).mean()), 3)
+                mc_board.append(mm)
+
+            mc = {
+                "n_draws": 5000,
+                "e_beat": round(base_rs["e_beat"], 3),
+                "chase": round(base_rs["chase"], 3),
+                "protect": round(base_rs["protect"], 3),
+                "mc_ev_captain": max(mc_board, key=lambda r: r["e_beat"])["web_name"] if mc_board else None,
+                "mc_chase_captain": max(mc_board, key=lambda r: (r["chase"], r["e_beat"]))["web_name"] if mc_board else None,
+                "mc_protect_captain": max(mc_board, key=lambda r: (r["protect"], r["e_beat"]))["web_name"] if mc_board else None,
+                "captain_board": sorted(mc_board, key=lambda r: r["e_beat"], reverse=True),
+                # Correctness check: MC E[your − field] must match the analytic full
+                # E[D] = base_mu (relative_score_moments over ALL players) up to MC
+                # noise. NOT net_swing — that sums your owned squad only and omits the
+                # drag from template you don't hold, so it is not E[D].
+                "field_gap_check": round(base_rs["your_mean"] - base_rs["field_mean"], 3),
+                "base_mu_check": round(base_mu, 3),
+            }
+    except Exception as e:
+        mc = {"error": f"MC unavailable: {e}"}
+
+    return {
+        "manager_id": manager_id,
+        "manager_name": f"{info.get('player_first_name', '')} {info.get('player_last_name', '')}".strip(),
+        "overall_rank": overall_rank,
+        "eo_gw": eo_gw,
+        "xp_gw": xp_gw,
+        "k_requested": k,
+        "n_mine_loaded": n_mine,
+        "n_elite_loaded": n_elite,
+        "z_quantile": Z_QUANTILE,
+        "net_swing": net_swing,          # E[D]: expected points vs your bracket
+        "rank_sigma": round(base_sigma, 2),  # std of that gap — your rank volatility
+        "ev_captain": ev_cap,            # max xP (expected-value optimal)
+        "chase_captain": chase_cap,      # best upside (rank-chaser's pick)
+        "protect_captain": protect_cap,  # best floor (rank-defender's pick)
+        "squad": squad,
+        "captain_board": captain_board,
+        "chase_targets": chase_targets[:15],
+        "protect_gaps": protect_gaps[:10],
+        "mc": mc,                        # Monte Carlo rank distribution (None/err-safe)
     }
 
 

@@ -353,6 +353,7 @@ def compute_points_distribution(
     availability: float = 1.0,
     p_60: float | None = None,
     haul_threshold: int = 5,
+    return_pmf: bool = False,
 ) -> dict:
     """Convolve component distributions into a total-points pmf.
 
@@ -472,7 +473,7 @@ def compute_points_distribution(
     p_appear = p_played * a
     mean_if_played = float(mean / p_appear) if p_appear > 1e-6 else mean
 
-    return {
+    out = {
         "mean": round(mean, 3),
         "mean_if_played": round(mean_if_played, 3),
         "p_haul": round(p_haul, 4),
@@ -480,3 +481,11 @@ def compute_points_distribution(
         "floor": floor,
         "std": round(var ** 0.5, 3),
     }
+    if return_pmf:
+        # The full points pmf over `points` (= np.arange(grid_len) - _POINT_OFFSET),
+        # i.e. outcomes from -_POINT_OFFSET upward. The Monte Carlo rank engine draws
+        # from this directly; everyone else reads the scalar summaries above. Not
+        # rounded (draws need the exact normalised mass). points[0] == -_POINT_OFFSET.
+        out["pmf"] = total_pmf
+        out["points"] = points
+    return out

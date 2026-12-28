@@ -1357,11 +1357,21 @@ def train_live_models(db: Session, use_historical: bool | None = None) -> dict:
     return _train_components(rows, hist)
 
 
-def predict_xp_with_models(models: dict, test_rows: list[dict]) -> dict[int, float]:
-    """Score feature rows using trained models. Returns {player_id: xp}.
-    Uses sigmoid CS blend, quantile blending, and haul uplift — same as backtest."""
+def predict_xp_with_models(
+    models: dict, test_rows: list[dict], collect_pmfs: bool = False
+):
+    """Score feature rows using trained models. Returns (player_xps, breakdowns).
+
+    With collect_pmfs=True, returns a third element for the Monte Carlo rank engine:
+    {"pmfs": {pid: [per-fixture points pmf, ...]}, "shift": {pid: float}, "points":
+    grid}. A DGW player has one pmf per fixture (draw each and sum — sampling the
+    convolution). `shift[pid]` = served xP − Σ(raw dist means): it is ~0 for MID/FWD
+    (served == unblended dist mean) and the v10 GK/DEF blend adjustment otherwise, so
+    MC means equal the served xP the rest of the app shows (Fork 4). The pmfs come
+    from the SAME compute_points_distribution call that feeds served xP — they cannot
+    drift from it."""
     if not models or not test_rows:
-        return {}
+        return ({}, {}, {"pmfs": {}, "shift": {}, "points": None}) if collect_pmfs else ({}, {})
 
     n = len(test_rows)
     mins_pred, p60_pred = _predict_two_stage_minutes(models, _extract_X(test_rows, MINUTES_FEATURES))
@@ -1393,6 +1403,9 @@ def predict_xp_with_models(models: dict, test_rows: list[dict]) -> dict[int, flo
 
     player_xps: dict[int, float] = {}
     player_breakdowns: dict[int, dict] = {}
+    player_pmfs: dict[int, list] = {}      # {pid: [per-fixture pmf]} when collect_pmfs
+    player_pmf_mean: dict[int, float] = {}  # {pid: Σ raw dist means} when collect_pmfs
+    points_grid = None
     for i, r in enumerate(test_rows):
         avail = availability_factor(r.get("cop"), r.get("status", 1.0))
         xp = compute_expected_points(
@@ -1429,10 +1442,16 @@ def predict_xp_with_models(models: dict, test_rows: list[dict]) -> dict[int, flo
             expected_saves=float(saves_pred[i]),
             p_60=float(p60_pred[i]) if p60_pred is not None else None,
             availability=avail,
+            return_pmf=collect_pmfs,
         )
         pid = r["player_id"]
         player_xps[pid] = player_xps.get(pid, 0) + _served_xp(
             r["element_type"], xp["total_xp"], r["pts_per_app"], dist["mean"])
+        if collect_pmfs:
+            player_pmfs.setdefault(pid, []).append(dist["pmf"])
+            player_pmf_mean[pid] = player_pmf_mean.get(pid, 0.0) + dist["mean"]
+            if points_grid is None:
+                points_grid = dist["points"]
         if pid not in player_breakdowns:
             # Attach distributional outputs (native P(haul), ceiling, variance)
             # so captaincy/differential endpoints can rank on upside.
@@ -1440,6 +1459,13 @@ def predict_xp_with_models(models: dict, test_rows: list[dict]) -> dict[int, flo
                   "floor": dist["floor"], "pred_std": dist["std"]}
             player_breakdowns[pid] = xp
 
+    if collect_pmfs:
+        # shift[pid] aligns the player's summed pmf mean to the served xP (Fork 4):
+        # 0 for MID/FWD, the GK/DEF blend adjustment otherwise.
+        shift = {pid: player_xps[pid] - player_pmf_mean.get(pid, 0.0) for pid in player_pmfs}
+        return player_xps, player_breakdowns, {
+            "pmfs": player_pmfs, "shift": shift, "points": points_grid,
+        }
     return player_xps, player_breakdowns
 
 

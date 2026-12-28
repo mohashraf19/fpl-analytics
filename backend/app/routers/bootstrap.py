@@ -31,7 +31,9 @@ async def sync(db: Session = Depends(get_db)):
 
 @router.post("/api/sync/fixtures", response_model=FixtureSyncResponse)
 async def sync_fixtures_endpoint(db: Session = Depends(get_db)):
-    return await sync_fixtures(db)
+    result = await sync_fixtures(db)
+    _invalidate_feature_cache()
+    return result
 
 
 @router.post("/api/sync/player-histories", response_model=HistorySyncResponse)
@@ -41,6 +43,23 @@ async def sync_histories(db: Session = Depends(get_db)):
     return result
 
 
+def _invalidate_feature_cache():
+    """Clear only the caches derived from fixture/team-strength state, keeping the
+    trained component models. A fixtures sync changes team ratings (get_match_xg
+    filters Fixture.finished) and therefore next-GW features/xP/horizon, but NOT
+    training data (models train off player_fixture). Dropping the model pickles here
+    would force a needless ~3-min retrain on every fixtures sync."""
+    import app.routers.analytics as analytics
+    analytics._cached_horizon = {}
+    analytics._cached_horizon_gw = None
+    analytics._cached_feature_rows = None
+    analytics._cached_feature_rows_gw = None
+    analytics._cached_all_xp = None
+    analytics._cached_all_xp_gw = None
+    analytics._cached_pmf_data = None
+    analytics._cached_pmf_data_gw = None
+
+
 def _invalidate_model_cache():
     """Clear cached models so next analytics request retrains on fresh data.
     Also removes on-disk model pickles — a re-sync changes training data."""
@@ -48,12 +67,7 @@ def _invalidate_model_cache():
     import glob, os
     analytics._cached_models = None
     analytics._cached_models_gw = None
-    analytics._cached_horizon = {}
-    analytics._cached_horizon_gw = None
-    analytics._cached_feature_rows = None
-    analytics._cached_feature_rows_gw = None
-    analytics._cached_all_xp = None
-    analytics._cached_all_xp_gw = None
+    _invalidate_feature_cache()
     try:
         for f in glob.glob(os.path.join(analytics._MODELS_DIR, "*.pkl")):
             os.remove(f)

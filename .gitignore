@@ -4,3 +4,6 @@ __pycache__/
 backend/fpl.db
 backend/data/historical/
 backend/data/models/
+.env
+backend/.env
+backend/data/advisor_config.json

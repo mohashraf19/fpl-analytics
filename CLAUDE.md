@@ -197,7 +197,8 @@ is**, not xG modelling. Everyone has xG.
 
 ## Build phases
 
-Current phase: **4+ — component models active, season sim working.**
+Current phase: **4+ — v10 distributional + position-aware served xP live
+(MODEL_VERSION=10), season sim working.**
 
 - [x] **Phase 0 — Data foundation.** Tables: `teams`, `fixtures`, `players`,
       `player_fixture`, `events`. Sync jobs for bootstrap, fixtures,
@@ -208,43 +209,72 @@ Current phase: **4+ — component models active, season sim working.**
       decay (half-life=8). Walk-forward: recomputed at each GW using only prior data.
 - [x] **Phase 3 — Minutes model.** Two-stage model (classify start/sub/out +
       regress minutes per class) — now **integrated into xP pipeline**. Features:
-      congestion, rotation, cop, status, played_rate, minutes_trend. Pipeline includes
-      0-minute players so classifier learns who gets benched.
-- [x] **Phase 4 — Component models.** Goals, assists, bonus use mean+Q75 quantile
-      regression blended by P(haul). CS uses sigmoid calibration + 0.8/0.2 blend
-      with rolling cs_rate. Haul uplift (P(haul)>0.18, scale 2.0). Features
-      include: opponent strength, home/away, congestion, rotation pressure,
-      interaction terms. Chip timing (TC/BB/WC), auto-sub, multi-transfer
-      combos (up to 5 banked FTs).
+      avg_minutes, start_rate, sub_rate, mins_std, congestion, rotation pressure,
+      pos_competitors, minutes_trend, riser_score. (`cop`/`status`/set-piece/pen
+      order were pulled — only current values exist and they leaked present state
+      onto historical rows; availability is applied live via `apply_availability`.)
+      Pipeline includes 0-minute players so the classifier learns who gets benched.
+- [x] **Phase 4 — Component models.** Goals, assists, bonus are **GBR mean only**
+      (the mean+Q75 blend was inert — `goals_q75≈0` for every player — and was
+      removed; the `HAUL_UPLIFT_SCALE` mean-inflation hack is banned and gone).
+      CS: CalibratedClassifierCV(GBC, sigmoid) + 0.8/0.2 blend with rolling cs_rate.
+      GC: Ridge, gated by P(60+). Saves: Ridge (GK). Cards: rolling rates. Features
+      include opponent strength, home/away, congestion, rotation pressure,
+      interaction terms. Chip timing (TC/BB/WC), auto-sub, multi-transfer combos
+      (up to 5 banked FTs).
+- [x] **Phase 4+ — distributional composition + served-xP policy.**
+      - **Distributional λ (v8/v9).** `compute_points_distribution` composes
+        `Σ_k P(k)·pts(k)` per component (CS⟺gc=0 coupling; empirical
+        P(bonus|returns,pos) tail), yielding native `p_haul`, ceiling, floor. Its
+        mean == `total_xp` by construction — it does **not** inflate hauler means
+        (that would be the banned HAUL_UPLIFT_SCALE error). Captaincy ranks on the
+        native `p_haul`.
+      - **Position-aware served xP (v10, MODEL_VERSION=10).**
+        `component_models._served_xp(element_type, model_xp, baseline_pts, dist_mean)`
+        — MID/FWD rank on the **unblended distributional mean**; GK/DEF keep
+        `_blend_xp` toward last-5 `pts_per_app` (defender CS+defcon returns the
+        composed dist under-weights at the very top). Wired into walk_forward_xp,
+        predict_xp_with_models (per-fixture dist for *every* row → DGW accumulation),
+        and season_sim. Bumping MODEL_VERSION invalidates the on-disk model cache;
+        a composition-only change needs only a backend restart.
+      - **GC 60-min gate (shipped 2026-12-10).** GC penalty now `× P(60+)` in
+        `scoring_rules.compute_expected_points` — the FPL goals-conceded penalty
+        only applies to players who reach 60 minutes (was applied regardless).
 
-      **Honest walk-forward numbers** (`analysis/evaluate.py`, model and baseline
-      scored on identical rows):
+      **Honest walk-forward numbers** (`analysis/evaluate.py`, v10 served xP, model
+      and baseline scored on identical rows; latest full run = 8588 rows):
 
-      | Population | n | Model | Baseline | Delta |
+      | Population | Model RMSE | vs baseline | Spearman | mA@5 |
       |---|---|---|---|---|
-      | all rows | 3310 | 2.928 | 3.567 | +17.9% |
-      | played (1+ min) | 2570 | 3.148 | 3.474 | +9.4% |
-      | started (60+ min) | 1934 | 3.423 | 3.453 | **+0.9%** |
+      | all rows | 2.850 | +19.9% | 0.441 | 4.02 |
+      | played (1+ min) | 3.057 | +12.0% | 0.263 | 4.33 |
+      | started (60+ min) | 3.314 | +4.3% | 0.070 | 4.60 |
 
-      The previously reported "RMSE 2.166, +41.0%" was a population artifact:
-      the baseline was measured only on 60+ minute rows while the model was
-      measured on every row, roughly half of which are zero-minute and trivially
-      predictable. On the population where decisions actually get made — players
-      who start — the model is currently level with a last-5 mean.
+      RMSE is the accuracy family; Spearman and mA@5 (mean actual points in the
+      top-5 per GW) are the decision family — never judge haulers by hauler-bucket
+      RMSE (see Evaluation discipline). The previously reported "RMSE 2.166, +41.0%"
+      was a population artifact (baseline on 60+ rows, model on all rows).
 - [ ] **Phase 5 — Derived signals.** Form-vs-luck (xG90 over/underperformance over a 4-6
       match window), risers (slope of minutes share and shot share vs season baseline),
       team momentum. `analysis/derived_signals.py` exists with form-vs-luck.
-- [ ] **Phase 6 — Optimiser + frontend.** React/Vite frontend started (9 tabs). MILP
+- [ ] **Phase 6 — Optimiser + frontend.** React/Vite frontend started (15 tabs). MILP
       optimiser in `analysis/optimiser.py`. LiveFPL EO integration planned.
 
 ### Remaining improvements
-- **Haulers are worse than baseline in every population** (5.51 vs 4.80 on 60+ min,
-  -15%). Root cause is structural, not a tuning problem: composing through
-  expectations caps xP at ~7-8 while haulers return 9-20. The mean+Q75 blend meant
-  to fix this is inert — P(goals=0)=0.96, so the 75th percentile of the target is
-  zero and the blend pulls predictions *down*. Fix is distributional: model λ per
-  component, compose `Σ_k P(k)·pts(k)`. That removes the Q75 blend and the
-  `HAUL_UPLIFT_SCALE` hack together and yields P(haul) natively.
+- **Composed xP caps ~7-8 while haulers return 9-20** — inherent to composing
+  through expectations. Handled for *decisions* by ranking captaincy on the
+  distributional `p_haul`/ceiling rather than the mean (the Q75-blend and
+  distributional-λ fixes are **done** — v4/v8/v9). The remaining *accuracy* gap is
+  GBR elite shrinkage: squared-error on zero-inflated counts regresses premiums
+  toward the base rate. A Poisson-loss goals estimator was tested and **rejected**
+  (over-regularised the elites the current hybrid already un-squashes) — don't
+  re-attempt without a new reason.
+- **Minutes accuracy for nailed starters is a dead end for xP** (tested + rejected
+  2026-12-10). FPL appearance points are a step function (1'/60' thresholds), so
+  sharpening a nailed player's E[minutes] changes zero points — they clear 60 in
+  both estimate and reality. Classifier calibration and a nailed-minutes blend both
+  washed out. Minutes only moves points at the boundaries (play/no-play, rotation
+  55-vs-65'), already covered by the model + `apply_availability`.
 - Snapshot `cop`, `status`, `penalties_order` and set-piece order per GW at sync
   time. They were removed from all training feature lists because only current
   values exist, which leaked present-day state onto historical rows. Availability
@@ -272,7 +302,11 @@ Current phase: **4+ — component models active, season sim working.**
 - `now_cost` is tenths of a million. Decide where conversion happens; never twice.
 - FPL scoring rules changed recently — defensive contributions were added. **Verify
   current rules against the official site before implementing the scoring composition.**
-  Do not take scoring rules from a tutorial, a blog, or from model memory.
+  Do not take scoring rules from a tutorial, a blog, or from model memory. Verified
+  vs LiveFPL 2026-12: DefCon = **2 pts**, threshold DEF=10 (CBIT) / MID-FWD=12
+  (CBIRT), **CS-independent**, all outfield, no documented minutes requirement; goal
+  GK=10/DEF=6/MID=5/FWD=4; CS GK-DEF=4/MID=1/FWD=0 (needs 60+); GC −1 per 2 for
+  GK/DEF (needs 60+); appearance 1pt <60 / 2pt 60+.
 - `GET /api/players` currently returns raw ORM objects with no response model.
 - Players change teams mid-season. `players.team` is current, not historical — join
   historical team through `fixtures`, not through `players`.
